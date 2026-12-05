@@ -1,0 +1,21 @@
+# Rust
+target/
+
+# Local credentials and state
+.env
+.env.*
+!.env.example
+*.db
+*.db-shm
+*.db-wal
+secrets/
+
+# Android / Gradle generated files
+.gradle/
+build/
+local.properties
+.idea/
+*.iml
+.cxx/
+.externalNativeBuild/
+**/jniLibs/**/*.so
