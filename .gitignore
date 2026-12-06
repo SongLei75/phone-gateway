@@ -1,5 +1,5 @@
 # Rust
-target/
+/target/
 
 # Local credentials and state
 .env
@@ -10,12 +10,16 @@ target/
 *.db-wal
 secrets/
 
-# Android / Gradle generated files
+# Android / Gradle
+*.jks
+*.keystore
 .gradle/
 build/
 local.properties
+google-services.json
 .idea/
 *.iml
 .cxx/
 .externalNativeBuild/
 **/jniLibs/**/*.so
+.kotlin/
