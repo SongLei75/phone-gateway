@@ -1,66 +1,73 @@
 package io.phonegateway.android.background
 
 import android.content.Context
+import android.os.Build
+import android.os.SystemClock
+import androidx.work.OneTimeWorkRequest
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
+import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
-import androidx.work.WorkManager
 import io.phonegateway.android.CommandExecutor
-import io.phonegateway.android.core.NativeCore
-import io.phonegateway.android.push.NotificationPublisher
+import io.phonegateway.android.core.ActivityHistory
+import io.phonegateway.android.core.CommandVerifier
 import io.phonegateway.android.core.SettingsStore
-import io.phonegateway.android.transport.GatewayClient
-import org.json.JSONObject
+import io.phonegateway.android.push.NotificationPublisher
 
-/** Signed commands are validated and replay-checked before any OS capability is called. */
+// Pre-Android 12 expedited requests require a foreground service. Use regular work there.
+internal fun OneTimeWorkRequest.Builder.urgent() = apply {
+    if (Build.VERSION.SDK_INT >= 31) setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+}
+
 class CommandWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
     override fun doWork(): Result {
+        val started = SystemClock.elapsedRealtime()
         val settings = SettingsStore(applicationContext)
-        if (!settings.backgroundEnabled || !settings.remoteCommands) return Result.success()
+        val registration = inputData.getString("registration") ?: return Result.failure()
+        val id = inputData.getString("id") ?: return Result.failure()
         val raw = inputData.getString("message") ?: return Result.failure()
-        val type = inputData.getString("content_type") ?: return Result.failure()
+        val history = ActivityHistory(applicationContext)
+        if (registration != settings.registration || !settings.backgroundEnabled || !settings.remoteCommands)
+            return Result.success()
 
-        val parsed = try {
-            JSONObject(NativeCore.inspect(type, raw, settings.commandKey, System.currentTimeMillis() / 1000))
-        } catch (_: Exception) {
+        val parsed = runCatching { CommandVerifier.inspect(id, raw, settings) }.getOrNull()
+        if (parsed == null || !settings.rememberCommand(id)) {
+            history.add("拒绝远程命令", "凭据、时间或请求编号无效")
             return Result.failure()
         }
-        if (parsed.optString("kind") != "command") {
-            settings.addHistory("远程命令拒绝", parsed.optString("message", "协议错误"))
-            return Result.success()
-        }
-        val id = parsed.getString("id")
-        if (!settings.rememberCommand(id)) {
-            settings.addHistory("远程命令拒绝", "重复或无法持久记录的编号")
-            return Result.success()
-        }
-        val result = try {
-            val name = parsed.getString("name")
-            val args = parsed.getJSONArray("args")
-            val parts = (0 until args.length()).map(args::getString)
-            CommandExecutor(applicationContext).execute(name, parts, settings.allowSimSwitch)
-        } catch (e: Exception) {
-            "执行失败：${e.message ?: e.javaClass.simpleName}"
-        }
-
-        settings.addHistory("远程命令 $id", result)
-        NotificationPublisher.show(applicationContext, "Phone Gateway 命令已执行", "请在应用内查看结果")
+        val start = SystemClock.elapsedRealtime()
+        val queued = (started - inputData.getLong("received", started)).coerceAtLeast(0)
+        val cmd = parsed.optJSONObject("command")
+        val action = cmd?.getString("action").orEmpty()
+        val label = CommandExecutor.label(action)
+        settings.received()
+        val result = if (cmd == null) CommandExecutor.failure(parsed.getString("message"))
+            else CommandExecutor(applicationContext).execute(cmd, settings.allowSimSwitch)
+        val elapsed = SystemClock.elapsedRealtime() - start
+        val error = result.getString("outcome") == "error"
+        val detail = if (error) result.getString("message") else "执行完成"
+        // Only delivery can retry. Never re-run the device operation on a handoff failure.
         try {
-            GatewayClient(settings).sendResult(id, result)
-        } catch (e: Exception) {
-            settings.addHistory("结果回传", "失败：${e.message ?: "网络错误"}")
+            ReplyWorker.schedule(applicationContext, settings, registration, id, result.toString(),
+                inputData.getLong("expires", 0L))
+        } catch (_: Exception) {
+            history.add(label, "$detail，回执未能保存")
+            NotificationPublisher.show(applicationContext, label, "结果未能回传，请核对设备状态")
+            return Result.failure()
         }
-        // Never retry a potentially destructive SIM operation.
+        history.add(label, "$detail · 调度 ${queued}ms · 验证 ${start - started}ms · 执行 ${elapsed}ms")
+        NotificationPublisher.show(applicationContext, label, detail, !error && action != "switch")
         return Result.success()
     }
 
     companion object {
-        fun schedule(context: Context, contentType: String, raw: String) {
-            val work = OneTimeWorkRequestBuilder<CommandWorker>()
-                .setInputData(workDataOf("content_type" to contentType, "message" to raw))
-                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+        fun schedule(context: Context, registration: String, id: String, raw: String, sent: Long) {
+            val time = if (sent > 0) sent else System.currentTimeMillis()
+            val work = OneTimeWorkRequestBuilder<CommandWorker>().urgent()
+                .setInputData(workDataOf("id" to id, "message" to raw, "registration" to registration,
+                    "received" to SystemClock.elapsedRealtime(), "expires" to time + 600_000))
                 .build()
             WorkManager.getInstance(context).enqueue(work)
         }

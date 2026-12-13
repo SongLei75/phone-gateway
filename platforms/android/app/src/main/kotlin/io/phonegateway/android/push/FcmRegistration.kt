@@ -12,15 +12,37 @@ import java.util.concurrent.TimeUnit
 class FcmRegistration(context: Context, private val settings: SettingsStore) {
     private val appContext = context.applicationContext
 
-    fun register(registrationSecret: String): String {
-        check(settings.gatewayUrl.startsWith("https://")) { "请先保存 Gateway 地址" }
-        GatewayClient(settings).register(registrationSecret, currentToken())
-        return "设备注册成功，设备密钥已加密存储"
+    fun register(url: String, secret: String) {
+        val base = url.trim().trimEnd('/')
+        val client = GatewayClient(base)
+        val token = currentToken()
+        settings.saveRegistration(base, client.register(secret, token), token)
     }
 
-    fun updateToken(): String {
-        GatewayClient(settings).updateToken(currentToken())
-        return "设备路由更新成功"
+    fun rotate() {
+        val token = currentToken()
+        val connection = settings.connection()
+        val client = GatewayClient(connection)
+        // The server requires the exact current destination when rotating credentials.
+        // Sync first so a recently changed FCM token cannot make rotation fail.
+        client.updateToken(token)
+        val credentials = client.rotate(token)
+        settings.saveRegistration(connection.url, credentials, token, rotation = true)
+    }
+
+    fun sync(force: Boolean = false) {
+        val id = settings.registration
+        try {
+            val token = currentToken()
+            val connection = settings.connection()
+            if (!force && !settings.routeError && token == settings.lastFcmToken) return
+            if (connection.registration != id) return
+            GatewayClient(connection).updateToken(token)
+            settings.recordSync(id, token)
+        } catch (e: Exception) {
+            settings.recordSync(id, null)
+            throw e
+        }
     }
 
     private fun currentToken(): String {

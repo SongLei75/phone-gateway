@@ -1,6 +1,15 @@
 # Phone Gateway
 
-Phone Gateway 是一个跨平台设备消息推送与远程命令执行项目，采用 **Rust 服务端 + Rust 跨平台客户端核心 + 各系统原生适配层** 的结构。当前包含已经运行的 Rust 网关服务端、可编译的 Rust 客户端核心和 Android Kotlin 客户端；iOS 仅预留目录。Android 已完成主要功能代码与 APK 构建；通用多签名版本已在 Android 15 实机安装，并通过 OMAPI 读取实体 eUICC 配置列表。Android FCM 真实推送、设备注册、Token 更新、本地 eUICC 配置切换，以及一次远程 `/sim list` 执行并通过 Bark 回传结果均已真机验证；完整远程命令矩阵、远程切卡、开机自启和深度休眠仍待验收。
+Phone Gateway 用 Rust 网关投递消息，由 Android 设备接收并执行已授权的命令。iPhone 上的快捷指令按目标设备返回的数据展示功能、卡槽和运营商配置，执行结果通过同一网关返回。
+
+## 快速使用
+
+1. 部署下方网关，通过 HTTPS 提供访问。用与服务端匹配的 Firebase 项目构建并安装 Android 应用。
+2. 在 Android 输入网关地址和注册凭证，点击「连接设备」。按需授权通知、远程命令和订阅信息读取。「检查连接」向本机发一条推送，收到后首页会更新最近接收时间。
+3. 在「后台运行与设备设置」查看接收、开机同步和前台服务。远程切卡需要额外确认，还需要卡片允许当前应用证书访问。
+4. 点击「导出 iOS 快捷指令」，阅读下文的凭据风险并确认后保存文件，通过可信方式传到 iPhone 导入。点击运行即可按实时菜单操作。
+
+**升级到 Android 0.3.0 时请同步更新网关，并重新导出快捷指令。** 命令改用带关联编号的 `/commands/{id}`，结果为结构化 JSON。旧快捷指令的请求编号和结果格式不适用。已注册的设备请先点「更新访问凭据」，旧 Token、命令密钥及待发回执将失效，已有设备授权保持不变。
 
 ## 工程结构
 
@@ -29,36 +38,41 @@ phone-gateway/
     │   │   ├── transport/      # Gateway HTTP 接口
     │   │   ├── background/     # WorkManager、开机与前台服务
     │   │   ├── sim/            # 电话服务与 OMAPI
-    │   │   └── ui/             # 原生设置界面与命令控制台
+    │   │   └── ui/             # 设备首页、连接设置、凭据与诊断
     │   └── gradlew             # Gradle 工程入口
-    └── ios/                    # 空占位
+    └── ios/shortcuts/          # iOS 快捷指令源码与模板构建工具
 ```
 
 ## Rust 网关功能（已实现）
 
-网关负责设备注册、设备密钥管理与消息转发。服务端不解析或执行终端命令，不保存消息历史，也不记录设备执行结果。
+网关负责设备注册、设备密钥管理、消息投递与通用请求/结果关联。服务端不解析或执行终端命令，不保存消息历史；只在内存中短期保留有容量和授权限制的不透明结果。
 
 - **FCM**（Firebase Cloud Messaging，Firebase 云消息推送）：跨平台云推送通道，当前已与 Android 真机联通，发送 data-only（纯数据）消息，包含 `gateway_content_type` 和 `gateway_content`。未来 iOS 可选择经 FCM 转交 APNs，但尚未实现 iOS 客户端。
 - **APNs**（Apple Push Notification service，苹果推送通知服务）：向自有 iOS 应用发送通知及自定义数据。
-- **Bark**：可选的第三方普通通知渠道，不支持远程命令透传。
+- **Bark**：可选的第三方普通通知渠道，不支持远程命令透传；可展示不超过网关消息大小限制的完整正文，避免 SIM 列表回执被固定截断为 512 字符。
 
-每台注册设备获得一个 `pg_` 开头的随机设备密钥。SQLite 数据库仅保存 SHA-256（Secure Hash Algorithm 256-bit，256 位安全散列算法）密钥摘要与推送路由，不保存消息正文。
+每台注册设备获得两枚独立的随机密钥。`pg_` 设备管理密钥只保存在接收端，`pgs_` 发送 Token 用于投递和查询。SQLite 数据库仅保存 SHA-256（Secure Hash Algorithm 256-bit，256 位安全散列算法）密钥摘要与推送路由，不保存消息正文。
 
 ### HTTP API
 
 | 方法 | 路径 | 功能 |
 | --- | --- | --- |
-| `POST` | `/devices` | 注册设备，返回设备密钥 |
-| `GET` | `/devices/{key}` | 查询设备通道 |
-| `PUT` | `/devices/{key}` | 更新设备推送令牌 |
-| `DELETE` | `/devices/{key}` | 注销设备 |
-| `POST` | `/push` | 使用 `Authorization: Bearer <设备密钥>` 发送消息 |
-| `POST` | `/push/{key}` | 在 URL 中提供密钥发送消息（不推荐） |
+| `POST` | `/devices` | 注册设备，返回 `device_key`、`sender_key`、`platform` |
+| `POST` | `/devices/rotate` | 使用设备管理密钥和当前注册的完整 `platform`、`token` 更换两枚密钥 |
+| `GET` | `/devices` | 查询设备通道 |
+| `PUT` | `/devices` | 更新设备推送令牌 |
+| `DELETE` | `/devices` | 注销设备 |
+| `POST` | `/commands/{id}` | 投递命令并最多等待 15 秒；完成返回 JSON `status=done`，否则返回 `status=pending` |
+| `GET` | `/commands/{id}` | 查询未过期的结果，支持 `?wait=15` 等待，默认立即返回，最多等待 15 秒 |
+| `POST` | `/commands/{id}/result` | 执行端用自身设备令牌回报 `{ "result": "..." }` |
+| `POST` | `/push` | 使用发送 Token 或本机管理密钥发送普通消息 |
 | `GET` | `/healthz` | 健康检查 |
 
 注册支持 `platform=fcm`、`apns`、`bark`。只有设备注册需要服务端准入凭证 `PHONE_GATEWAY_REGISTRATION_SECRET`；未配置时默认禁止注册，原生推送必须先配置平台凭证。
 
 `/push` 接受 JSON（JavaScript Object Notation，JavaScript 对象表示法）或纯文本，单条 UTF-8 消息最长 **2800 字节**。对于 JSON，`title`、`body`、`type`、`action` 等字段不会被网关解释为可执行命令；客户端自行解析、授权并处理。平台接受推送后返回 `202 Accepted`，不表示手机已经收到或执行成功。
+
+`/commands` 以请求 ID 关联任务，命令投递和查询使用发送 Token，设备管理和结果回报使用设备管理密钥。原先把密钥放在路径中的 `/devices/{key}` 和 `/push/{key}` 已移除。均通过 `Authorization: Bearer <token>` 传递。服务端只保存结果文本，不识别业务模块；内存最多缓存 512 条、保留 10 分钟，重启后清空，超时不能证明命令未执行。查询和切换均不能自动重发命令。`/push` 仅用于普通消息。网关向 FCM/APNs 附带独立的 `gateway_request_id` 传输字段，客户端要求它与已签名的正文 ID 相同。服务端不解析命令语义。
 
 ### 构建与运行服务端
 
@@ -89,23 +103,18 @@ set +a
 | `APNS_TEAM_ID`、`APNS_KEY_ID`、`APNS_TOPIC`、`APNS_PRIVATE_KEY` | Apple 推送凭证 |
 | `APNS_SANDBOX` | Apple 推送开发环境开关 |
 
-面向公网应使用 HTTPS（Hypertext Transfer Protocol Secure，加密超文本传输协议）。设备密钥可用于发送消息和更新、删除对应设备路由，不应写入访问日志。
+面向公网应使用 HTTPS（Hypertext Transfer Protocol Secure，加密超文本传输协议）。密钥不得写入 URL 或访问日志。轮换如果遇到断网，服务端生效但设备未收到新凭据时需重新注册。
 
 ## Android 客户端（已实现主体代码，部分真机功能待验收）
 
 Android 最低版本为 9（API 28），当前仅打包 ARM64 架构。采用 Kotlin 作为系统适配层，Rust `core/` 负责统一消息语义、斜杠命令解析、时间限制与 HMAC-SHA256（Hash-based Message Authentication Code using Secure Hash Algorithm 256，基于 SHA-256 的消息认证码）签名验证。JNI（Java Native Interface，Java 本地接口）连接 Kotlin 与 Rust。
 
-具备的代码功能：
+### 运行和诊断
 
-- FCM（Firebase Cloud Messaging，Firebase 云消息推送）接收 Gateway 发出的纯数据消息，并展示 Android 本地通知。
-- 通过现有 Gateway `POST /devices` 注册 Android 设备、`PUT /devices/{key}` 更新 FCM Token；服务器无需任何新增路由。
-- 设备注册完成后，可在客户端点「发送端到端测试通知」通过现有 `/push` 向自身发送真实推送，整个流程不导出设备密钥。
-- 原生设置界面：HTTPS Gateway 地址、注册准入凭证、加密保存设备密钥和回执投递密钥。
-- 后台接收、开机恢复 Token 同步、可选的用户主动开启的前台服务。Android 电池优化和厂商自启动限制不保证完全常驻。
-- 通用远程命令鉴权：HMAC 签名、180 秒时间窗口、持久化编号去重和敏感指令独立开关。Rust Core 负责消息解析、命令解析和鉴权；Android 的 `CommandExecutor` 统一分发本地与远程命令。正式构建默认使用独立命令密钥；开发验收可显式启用设备 PG Token 复用模式。不会执行任意 Shell 指令。
-- 本地命令控制台、最近操作记录；eUICC 标识在记录中脱敏。界面可查看当前 APK 每个签名者的公开证书指纹，用于诊断和管理卡片授权。
-- 本地 SIM 切换通过系统界面确认执行，不依赖远程切卡开关；远程签名命令必须另行获得用户授权。
-- SIM 卡槽和当前订阅查询，兼容 eUICC 通过 Android OMAPI（Open Mobile API，开放移动接口）读取配置及发起启用请求；不依赖 9eSIM 官方 App，也没有品牌 Provider 层。
+- 首页展示本地就绪状态、最近接收和回报成功时间。就绪只表示配置允许接收命令，不能保证设备始终在线。开机、启动应用、恢复后台接收和 FCM Token 变化时检查推送路由，Token 未变化且无故障时免于重复上传。
+- 首页仅显示最近两条活动。「查看全部」保留最近 30 条及时间，可清空记录，防重放编号、待发结果和凭据独立保留。活动详情展示调度、验证和执行耗时，设备设置显示最近一次回执调度、回报耗时。网关响应头 `Server-Timing` 分别给出推送接口耗时 `delivery` 和等待回执耗时 `wait`，单位为毫秒。
+- 在「设备设置 → 诊断工具」可同步路由、查看签名证书、执行本地命令。本地切卡须在设备上确认。更换网关时必须重新注册，成功后替换本机凭据，关闭远程命令和远程切卡。旧网关的注册需由管理者单独处理，原待发结果不会投递到新网关。
+- 执行完成后，独立的 WorkManager 任务持久化加密回执，等待 Wi-Fi 或蜂窝网络可用。Android 12 及以上请求加急调度，配额不足时转为普通任务。只有回执可重试，过期停止。过大的结果会返回明确错误。
 
 ### 构建 Android APK
 
@@ -117,7 +126,7 @@ cargo install cargo-ndk --locked
 make android
 # 自行部署者可指定自己的 Firebase 配置，不需要修改仓库文件：
 make android FIREBASE_CONFIG=/absolute/path/to/google-services.json
-# 受控开发验收时，显式复用设备 PG Token 作为命令 HMAC 密钥：
+# 受控开发验收时，显式复用 PG 发送 Token 作为命令 HMAC 密钥：
 ANDROID_SIGNERS_FILE=/absolute/path/to/signers.list \
 ORG_GRADLE_PROJECT_phoneGatewayUseDeviceKeyForCommands=true make android
 ```
@@ -147,15 +156,13 @@ ANDROID_SIGNERS_FILE=/absolute/path/to/signers.txt make android
 
 Android 将**完整签名者集合**视作应用身份，正式发布后不能随意增删社区签名者，否则通常无法覆盖升级已有安装。已有单签名安装版改为多签名，需要卸载再安装，原应用本地设置会被清除；**SIM 卡内的运营商配置不会因应用卸载而删除**。社区公开签名并非私有身份，不能单独用于可靠的应用更新身份保护；正式发行应保留自己的私有签名。
 
-对于允许持卡人管理 ARA-M 的卡片，可以通过卡片支持的授权管理方式添加发行者的自有证书指纹，无需增加额外签名者。若卡片规则不允许修改，且不存在可用的已授权签名材料，则应明确报告授权不足，不保证任意 eUICC 都可管理。手机内「查看应用签名证书」提供当前签名者 SHA-1 和 SHA-256 指纹（公开信息，而不是私钥）。
+对于允许持卡人管理 ARA-M 的卡片，可以通过卡片支持的授权管理方式添加发行者的自有证书指纹，无需增加额外签名者。若卡片规则不允许修改，且不存在可用的已授权签名材料，则应明确报告授权不足，不保证任意 eUICC 都可管理。手机内「诊断工具 → 查看签名证书」提供当前签名者 SHA-1 和 SHA-256 指纹（公开信息，而不是私钥）。
 
 **注意**：多签名 APK 更适合自行分发；Google Play 对多签名发布有额外限制，不能默认将这一 APK 当作可上架的 Play 版本。
 
 ### 配置 Firebase 与 Gateway
 
 要使 FCM 真正工作，需为**自己的 Android 应用**创建 Firebase 项目、注册包名 `io.phonegateway.android`（如更改包名则同时修改 Firebase 应用记录）、使用 `make android FIREBASE_CONFIG=/absolute/path/to/google-services.json` 构建。也可将配置放在 `platforms/android/app/google-services.json` 后使用普通 `make android`。该文件被 Git 忽略，不能提交包含部署者专属设置的配置。FCM 客户端配置参数不是服务端私钥；自行部署者需使用自己的 Firebase 项目，并把具备 FCM 发送权限的服务账号凭证仅放在自己的 PG Server 环境中，严禁打包进 APK 或仓库。服务端仍需由部署者提供相应 Firebase 服务账号，具体见前面的 `FCM_SERVICE_ACCOUNT`。
-
-打开客户端后填写 HTTPS Gateway 地址和注册准入密钥，点击「注册 FCM 设备」；注册凭证不会保存到客户端。注册成功后可点击「发送端到端测试通知」直接通过当前设备密钥向本机发出真实测试推送，无须导出密钥。设备令牌变动后可自动同步路由，或点击手动同步。
 
 ### 消息格式
 
@@ -165,60 +172,64 @@ Android 将**完整签名者集合**视作应用身份，正式发布后不能�
 {"title":"状态通知","body":"网关已正常运行"}
 ```
 
-远程命令必须使用以下 JSON 格式，并在客户端启用「允许签名的远程命令」：
+远程命令必须使用以下 JSON 格式，并在客户端启用「允许远程命令」：
 
 ```json
 {
   "type": "command",
   "id": "cmd-unique-0001",
   "timestamp": 1790000000,
-  "command": "/sim list",
+  "command": "/sim slots",
   "signature": "<64 位十六进制 HMAC-SHA256>"
 }
 ```
 
-`timestamp` 必须是发送时的 Unix 秒级时间戳，与客户端时间偏差不可超过 180 秒。签名消息是 `id + "\n" + timestamp + "\n" + command` 的 UTF-8 字节。默认情况下，HMAC 密钥是 Android 客户端首次使用时在本机生成的 32 字节随机数，可在 App 中复制，仅交给受信任的命令发送者；设备投递 PG Token 与命令签名密钥相互独立。
+`timestamp` 必须是发送时的 Unix 秒级时间戳，与客户端时间偏差不可超过 180 秒。签名消息是 `id + "\n" + timestamp + "\n" + command` 的 UTF-8 字节。默认情况下，HMAC 密钥是 Android 客户端首次使用时在本机生成的 32 字节随机数，可在 App 中复制，仅交给受信任的命令发送者；PG 发送 Token 与命令签名密钥相互独立。
 
-开发验收时可显式设置 Gradle 属性 `phoneGatewayUseDeviceKeyForCommands=true`，让当前构建使用设备 PG Token 中 64 位十六进制部分作为 HMAC 密钥。这样电脑只需配置 `PG_API_KEY`，即可同时完成 `/push` 投递认证和命令 HMAC 签名，无需单独复制命令密钥。该模式默认关闭，任何持有该设备 PG Token 的人都能发送普通远程命令，**仅用于受控开发验收，不得用于公开发行**。远程 SIM 切换仍必须单独打开客户端的高风险操作开关。
-
-命令执行结果写入客户端本地记录；如果用户配置另一台 Gateway 设备的投递密钥作为「回复设备密钥」，还会使用现有 `POST /push` 将执行结果推送到该设备（例如已注册的 Bark），不需要新增服务端接口。`202 Accepted` 只代表转发受理，不是远端已阅读的确认。
+快捷指令使用独立密钥，签名覆盖的 ID 以 `sc-` 开头。普通命令使用其他前缀，客户端只读取对应的一把密钥。ID 长度为 8～64 个 ASCII 字符，允许字母、数字、点、下划线和连字符。开发验收构建可显式设 `phoneGatewayUseDeviceKeyForCommands=true`，让主命令密钥取自发送 Token 的十六进制部分。此模式默认关闭，任何持有 Token 的人都能发送普通命令，禁止用于公开发行。远程切卡仍需设备侧独立授权。
 
 ### 从电脑发送消息与远程命令
 
-电脑可以用目标设备的 **PG 设备密钥**向 PG Server 发起消息投递，不需要 FCM Token。例如（先在本机安全设置 `PG_SERVER`、`PG_DEVICE_KEY`，不要把凭证写入脚本或版本库）：
+电脑可以用目标设备的 **PG 发送 Token** 向 PG Server 发起消息投递，不需要 FCM Token。例如（先在本机安全设置 `PG_SERVER`、`PG_SENDER_KEY`，不要把凭证写入脚本或版本库）：
 
 ```bash
 curl -i "$PG_SERVER/push" \
-  -H "Authorization: Bearer $PG_DEVICE_KEY" \
+  -H "Authorization: Bearer $PG_SENDER_KEY" \
   -H 'Content-Type: application/json' \
   --data '{"title":"电脑测试","body":"来自 PG Server 的消息"}'
 ```
 
-远程查询或切换 SIM 必须先显式开启「允许签名的远程命令」。默认正式构建还需要独立的 **命令签名密钥**；开发验收构建可按上文显式启用设备密钥复用模式。以下示例使用复用模式，电脑只需设置 `PG_API_KEY`（其值为目标 Android 设备现有 PG Token）：
+发送签名命令前，在「管理访问凭据」复制发送 Token 和主命令密钥，分别安全设置为 `PG_SENDER_KEY` 和 `PG_COMMAND_KEY`。以下示例使用默认的独立命令密钥。
 
 ```bash
-python3 - <<'PY' | curl -i "$PG_SERVER/push" \
-  -H "Authorization: Bearer $PG_API_KEY" \
-  -H 'Content-Type: application/json' --data-binary @-
-import hashlib, hmac, json, os, secrets, time
-command = '/sim list'
-command_id = secrets.token_hex(12)
+python3 - <<'PYTHON'
+import hashlib, hmac, json, os, secrets, time, urllib.request
+command = '/capabilities'
+request_id = secrets.token_hex(12)
 timestamp = int(time.time())
-payload = f'{command_id}\n{timestamp}\n{command}'.encode()
-device_key = os.environ['PG_API_KEY']
-secret_hex = device_key.removeprefix('pg_')
-signature = hmac.new(bytes.fromhex(secret_hex), payload, hashlib.sha256).hexdigest()
-print(json.dumps({'type': 'command', 'id': command_id, 'timestamp': timestamp,
-                  'command': command, 'signature': signature}))
-PY
+payload = f'{request_id}\n{timestamp}\n{command}'.encode()
+signature = hmac.new(bytes.fromhex(os.environ['PG_COMMAND_KEY']), payload, hashlib.sha256).hexdigest()
+body = dict(type='command', id=request_id, timestamp=timestamp, command=command, signature=signature)
+url = os.environ['PG_SERVER'].rstrip('/') + '/commands/' + request_id
+headers = {'Authorization': 'Bearer ' + os.environ['PG_SENDER_KEY'], 'Content-Type': 'application/json'}
+print('请求编号', request_id)
+with urllib.request.urlopen(urllib.request.Request(url, json.dumps(body).encode(), headers), timeout=45) as r:
+    reply = json.load(r)
+    print(r.headers.get('Server-Timing'))
+if reply['status'] == 'pending':
+    with urllib.request.urlopen(urllib.request.Request(url + '?wait=15', headers=headers), timeout=25) as r:
+        reply = json.load(r)
+print(json.loads(reply['result']) if reply['status'] == 'done' else '结果未知，请按同一编号查询')
+PYTHON
 ```
 
-**注意**：`curl` 的 HTTP 202 仅说明 FCM 接受了推送，不是手机执行结果。现有服务端不保存命令执行结果，也不支持在 `curl` 请求里同步返回。现有回执机制须由客户端预先配置另一台已注册 PG 设备的「回复设备密钥」；如需要电脑终端直接等待命令结果，必须额外设计受鉴权保护的异步结果接收机制。对于 SIM 信息，`/sim list` 提供系统卡槽与订阅状态，但 Android 的 `system_embedded` 字段不能可靠识别可拔插 eUICC；`/sim <slot> list` 提供卡内配置的标识、名称和启用状态，不代表具备任意运营商配置的全部详细信息。远程 `/sim <slot> switch` 还必须独立启用高风险授权，实际切卡可能中断蜂窝网络。
+HTTP 层的 `done` 表示收到设备回执。解析 `result` 字符串中的 JSON 后，`outcome=ok` 表示操作已完成或已受理，`outcome=error` 时查看 `message`。超时、网络错误或 `pending` 都不能证明未执行，禁止自动重新发送切卡命令。
 
 目前支持的命令：
 
 ```text
-/sim list                      # 查询卡槽
+/capabilities                  # 查询模块列表 modules
+/sim slots                     # 查询卡槽 slots
 /sim <slot> show               # 当前订阅信息
 /sim <slot> list               # 读取实体 eUICC 卡内配置
 /sim <slot> switch <iccid>     # 请求启用配置，需另外授权
@@ -226,9 +237,14 @@ PY
 
 `slot` 是从 0 开始的系统物理卡槽编号，`iccid`（Integrated Circuit Card Identifier，集成电路卡标识符）是配置的稳定标识符。实体卡的管理必须得到卡片 ARA-M（Access Rule Application Master，访问规则管理应用）授权：**普通 Android 权限不意味着任意第三方签名都能访问 eUICC 配置**。远程切换可能中断运营商连接；当前实现仅在 eUICC 返回成功时表示卡片已受理，仍需要查询卡片状态与移动网络恢复情况确认最终结果。
 
-### 当前验收边界
+### 导出、撤销和使用快捷指令
 
-- Rust 原生库与 Android Debug APK 已编译成功；通用多重签名 Release APK 也已完成双签名 v2 校验。未编写或运行单元测试。
-- **FCM 真机验证通过**：Android 客户端已通过 Google Play 服务获取 FCM Token，向现有 PG Server 注册成功；电脑使用 `PG_API_KEY` 发送普通通知，服务端返回 HTTP 202，Android 通知栏实际出现消息。客户端手动更新 FCM Token 路由也返回成功。
-- **SIM 真机已验证**：Android 15 ARM64 实机通过无线 ADB 安装正式包名 `io.phonegateway.android` 的双签名 APK，系统中读取到两个签名证书；应用通过 JNI 调用 Rust 后，使用标准 Android OMAPI 成功执行 `/sim 0 list`，列出卡内五个 eUICC 配置及启用状态，无须依赖其他 eSIM 管理 App。`/sim list` 也已读取两个卡槽及当前运营商订阅；本地切卡与切回均已验证，移动网络恢复正常。远程 `/sim list` 已经通过 FCM 执行并经 Bark 返回结果；本次设备密钥复用构建已安装，但其远程命令验收仍待完成。
-- Android 15 真机已验证本地通知展示，以及多签名版前台服务手动开启、返回桌面持续运行和通过 App 开关关闭。开机恢复、深度休眠和锁屏远程推送尚未验收。Android 的休眠、厂商省电策略、用户强制停止均可能限制后台任务。`specialUse` 前台服务类型在上架 Google Play 时需要满足平台政策与用途审核。
+**文件包含 PG 发送 Token 和独立的快捷指令命令密钥。** 生成时会将整个文件交给第三方 Shortcuty 签名，Apple 也可能接收副本。持有文件者可投递、查询结果和执行已授权命令，不能更新或删除设备路由，也不能代设备回报结果。请仅在信任这些服务时确认上传，妥善保管文件。通过「管理访问凭据」撤销会停用所有已导出的快捷指令命令密钥，发送 Token 仍能投递和查询。泄露时请在「管理访问凭据」重置全部访问凭据，并更新所有发送端。
+
+运行时快捷指令在本地网页中进行 HMAC 签名，只向配置的网关发送命令。菜单依次使用 `/capabilities`、`/sim slots`、`/sim <slot> list` 查询真实数据。点击未启用配置会直接请求切换。每轮只发一个 POST，收到 `pending` 才按原 ID 再等待一次。详见 [快捷指令源码、编译和调试说明](platforms/ios/shortcuts/README.md)。
+
+### 验证范围
+
+- Android 0.3.0 双签名 Release 与 ARM64 网关已构建，Android 15 真机覆盖安装、启动、设备凭据轮换、旧密钥失效、本机推送检查和活动记录显示已验证。网关同步返回、延迟回执和请求隔离已在本地隔离环境验证。
+- 0.3.0 快捷指令模板通过编译、虚构凭据文件签名、Revyl iOS 27.0 模拟器导入及运行。隔离网关验证了三级动态菜单、按原 ID 等待、模拟切换回执、业务错误、未支持模块和配置页取消。iPhone 真机与真实 Android 的端到端命令、断网回执恢复、重启和深度休眠场景仍待验证。
+- 早期版本已验证 Android 真机读取卡槽、读取获授权卡片配置及本地切卡。当前版本未对真实 SIM 执行切换。设备是否能后台接收仍受系统省电策略、厂商设置和强制停止影响。

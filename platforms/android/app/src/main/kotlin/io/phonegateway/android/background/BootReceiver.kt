@@ -11,7 +11,7 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
         val settings = SettingsStore(context)
-        if (!settings.backgroundEnabled || !settings.autoStart || settings.deviceKey.isBlank()) return
+        if (!settings.backgroundEnabled || !settings.autoStart || !settings.registered) return
         if (FirebaseApp.getApps(context).isEmpty()) return
         TokenSyncWorker.schedule(context)
     }

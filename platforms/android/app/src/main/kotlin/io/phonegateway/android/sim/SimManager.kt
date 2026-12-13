@@ -3,6 +3,7 @@ package io.phonegateway.android.sim
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.telephony.SubscriptionInfo
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
 import org.json.JSONArray
@@ -13,45 +14,42 @@ class SimManager(private val context: Context) {
     private val telephony = context.getSystemService(TelephonyManager::class.java)
     private val subscriptions = context.getSystemService(SubscriptionManager::class.java)
 
-    fun execute(args: List<String>, allowSwitch: Boolean): String = synchronized(simLock) {
-        when {
-            args == listOf("list") -> slotList().toString(2)
-            args.size == 2 && args[1] == "show" -> slotInfo(slot(args[0])).toString(2)
-            args.size == 2 && args[1] == "list" -> {
-                val slot = slot(args[0])
-                val list = EuiccCard(context, slot).profiles()
-                val json = JSONArray()
-                list.forEach {
-                    json.put(JSONObject().put("id", it.iccid).put("name", it.label)
-                        .put("enabled", it.enabled))
+    fun execute(command: JSONObject): JSONObject = synchronized(simLock) {
+        val action = command.getString("action")
+        if (action == "slots") return@synchronized JSONObject().put("slots", slotList())
+        val slot = command.getLong("slot")
+        require(slot in 0L until telephony.phoneCount.toLong()) { "卡槽编号不存在" }
+        val index = slot.toInt()
+        when (action) {
+            "show" -> slotInfo(index, activeSubscriptions())
+            "profiles" -> {
+                val profiles = JSONArray()
+                EuiccCard(context, index).profiles().forEach {
+                    profiles.put(JSONObject().put("id", it.iccid).put("name", it.label)
+                        .put("status", if (it.enabled) "active" else "inactive"))
                 }
-                JSONObject().put("slot", slot).put("profiles", json).toString(2)
+                JSONObject().put("slot", index).put("profiles", profiles)
             }
-            args.size == 3 && args[1] == "switch" -> {
-                check(allowSwitch) { "SIM 切换未被用户授权，请在设置中启用" }
-                val slot = slot(args[0])
-                EuiccCard(context, slot).switchProfile(args[2])
-            }
-            else -> "支持：/sim list；/sim <slot> show；/sim <slot> list；/sim <slot> switch <iccid>"
+            "switch" -> JSONObject().put("message",
+                EuiccCard(context, index).switchProfile(command.getString("iccid")))
+            else -> error("UNSUPPORTED")
         }
-    }
-
-    private fun slot(raw: String): Int {
-        val id = raw.toIntOrNull() ?: error("卡槽编号无效")
-        require(id in 0 until telephony.phoneCount) { "卡槽编号不存在" }
-        return id
     }
 
     private fun canReadPhone() =
         context.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
 
+    private fun activeSubscriptions() =
+        if (canReadPhone()) subscriptions.activeSubscriptionInfoList.orEmpty() else null
+
     private fun slotList(): JSONArray {
         val result = JSONArray()
-        for (slot in 0 until telephony.phoneCount) result.put(slotInfo(slot))
+        val active = activeSubscriptions()
+        for (slot in 0 until telephony.phoneCount) result.put(slotInfo(slot, active))
         return result
     }
 
-    private fun slotInfo(slot: Int): JSONObject {
+    private fun slotInfo(slot: Int, active: List<SubscriptionInfo>?): JSONObject {
         val state = telephony.getSimState(slot)
         val info = JSONObject()
             .put("slot", slot)
@@ -62,8 +60,8 @@ class SimManager(private val context: Context) {
                 TelephonyManager.SIM_STATE_PIN_REQUIRED -> "PIN_REQUIRED"
                 else -> "UNKNOWN($state)"
             })
-        if (canReadPhone()) {
-            val sub = subscriptions.activeSubscriptionInfoList?.firstOrNull { it.simSlotIndex == slot }
+        if (active != null) {
+            val sub = active.firstOrNull { it.simSlotIndex == slot }
             if (sub != null) {
                 info.put("subscription_id", sub.subscriptionId)
                 info.put("carrier", sub.carrierName.toString())

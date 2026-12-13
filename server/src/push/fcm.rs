@@ -114,7 +114,7 @@ impl Fcm {
         let access_token = self.access_token().await?;
         // 仅发 data 消息，让独立 Android 客户端收到回调后决定如何显示和处理。
         // 不能同时使用 notification：其后台自动显示机制会阻碍客户端立即处理数据。
-        let request = serde_json::json!({
+        let mut request = serde_json::json!({
             "message": {
                 "token": destination,
                 "data": {
@@ -127,6 +127,9 @@ impl Fcm {
                 }
             }
         });
+        if let Some(id) = &message.request_id {
+            request["message"]["data"]["gateway_request_id"] = id.as_str().into();
+        }
         let response = self
             .http
             .post(format!(

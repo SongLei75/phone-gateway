@@ -1,28 +1,36 @@
-//! 所有功能的通用斜杠命令语法，不依赖 SIM 等具体模块。
+//! Client command grammar. Slot availability and card access belong to the platform.
 use serde::Serialize;
 
 #[derive(Debug, Serialize)]
-pub struct Command {
-    pub name: String,
-    pub args: Vec<String>,
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum Command {
+    Capabilities,
+    Slots,
+    Show { slot: u32 },
+    Profiles { slot: u32 },
+    Switch { slot: u32, iccid: String },
 }
 
 pub fn parse(input: &str) -> Result<Command, &'static str> {
     if input.len() > 1024 || !input.starts_with('/') || input.contains(['\n', '\r', '\0']) {
-        return Err("invalid command");
+        return Err("INVALID_ARGUMENTS");
     }
-    let mut parts = input.split_whitespace();
-    let name = parts.next().ok_or("empty command")?;
-    let name = name.strip_prefix('/').ok_or("missing command prefix")?;
-    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
-        return Err("invalid command name");
+    let fields = input.split_whitespace().collect::<Vec<_>>();
+    let slot = |s: &str| s.parse::<u32>().map_err(|_| "INVALID_ARGUMENTS");
+    match fields.as_slice() {
+        ["/capabilities"] => Ok(Command::Capabilities),
+        ["/sim", "slots"] => Ok(Command::Slots),
+        ["/sim", n, "show"] => Ok(Command::Show { slot: slot(n)? }),
+        ["/sim", n, "list"] => Ok(Command::Profiles { slot: slot(n)? }),
+        ["/sim", n, "switch", iccid]
+            if (18..=22).contains(&iccid.len()) && iccid.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            Ok(Command::Switch {
+                slot: slot(n)?,
+                iccid: (*iccid).into(),
+            })
+        }
+        ["/sim" | "/capabilities", ..] => Err("INVALID_ARGUMENTS"),
+        _ => Err("UNSUPPORTED"),
     }
-    let args: Vec<String> = parts.map(str::to_owned).collect();
-    if args.len() > 12 || args.iter().any(|s| s.len() > 160) {
-        return Err("too many or too long arguments");
-    }
-    Ok(Command {
-        name: name.into(),
-        args,
-    })
 }

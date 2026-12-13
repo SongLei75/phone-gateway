@@ -3,315 +3,289 @@ package io.phonegateway.android.ui
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
-import android.content.ClipData
-import android.content.ClipDescription
-import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
-import android.os.PersistableBundle
 import android.provider.Settings
-import android.text.InputType
-import android.widget.Button
-import android.widget.CheckBox
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
-import io.phonegateway.android.BuildConfig
-import io.phonegateway.android.CommandExecutor
+import android.widget.Toast
+import com.google.firebase.FirebaseApp
+import io.phonegateway.android.R
 import io.phonegateway.android.background.KeepAliveService
-import io.phonegateway.android.core.NativeCore
+import io.phonegateway.android.background.TokenSyncWorker
+import io.phonegateway.android.core.ActivityHistory
 import io.phonegateway.android.core.SettingsStore
 import io.phonegateway.android.push.FcmRegistration
 import io.phonegateway.android.push.NotificationPublisher
-import io.phonegateway.android.sim.SigningIdentity
 import io.phonegateway.android.transport.GatewayClient
-import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
-/** Native settings and local command console; never executes commands from intents. */
-class MainActivity : Activity() {
-    private lateinit var settings: SettingsStore
-    private lateinit var status: TextView
-    private lateinit var output: TextView
-    private lateinit var gatewayInput: EditText
-    private lateinit var registrationInput: EditText
-    private lateinit var replyInput: EditText
-    private lateinit var commandInput: EditText
-    private var switchCheckbox: CheckBox? = null
+class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListener {
+    private val settings by lazy { SettingsStore(this) }
+    private val history by lazy { ActivityHistory(this) }
+    private val prefs by lazy { getSharedPreferences("gateway_settings", MODE_PRIVATE) }
+    private val ui by lazy { GatewayViews(this) }
+    private val tools by lazy { DeviceTools(this, settings) }
+    private enum class Page { HOME, SETUP, OPTIONS, HISTORY }
+    private var page = Page.HOME
+    private var task: Thread? = null
+    private var progress: AlertDialog? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        if (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK !=
+            android.content.res.Configuration.UI_MODE_NIGHT_YES) setTheme(android.R.style.Theme_Material_Light_NoActionBar)
         super.onCreate(savedInstanceState)
-        settings = SettingsStore(this)
         NotificationPublisher.init(this)
-
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(34, 28, 34, 50)
+        setContentView(ui.scroll)
+        if (savedInstanceState == null && settings.registered && settings.backgroundEnabled) {
+            TokenSyncWorker.schedule(this)
+            if (settings.keepAlive) service()
         }
-        val scroll = ScrollView(this).apply {
-            isFillViewport = true
-            addView(root)
-        }
-        setContentView(scroll)
-
-        heading(root, "Phone Gateway", 23f)
-        status = heading(root, "", 14f)
-        refreshStatus()
-
-        buildConnectionSection(root)
-        buildSecuritySection(root)
-        buildCommandSection(root)
-
-        if (settings.keepAlive && settings.backgroundEnabled) startServiceFromUser()
+        show(if (settings.registered) Page.HOME else Page.SETUP)
     }
 
-    private fun buildConnectionSection(root: LinearLayout) {
-        heading(root, "网关连接", 19f)
-        gatewayInput = field(root, "https://gateway.example.com", settings.gatewayUrl)
-        registrationInput = field(root, "注册准入密钥（仅注册时使用）", "", password = true)
-        replyInput = field(root, "回复设备密钥（可选，推送执行结果）", settings.replyKey, password = true)
+    override fun onStart() {
+        super.onStart()
+        prefs.registerOnSharedPreferenceChangeListener(this)
+        if (page != Page.SETUP) render()
+    }
 
-        button(root, "保存连接设置") {
-            val base = gatewayInput.text.toString().trim().trimEnd('/')
-            if (!base.startsWith("https://") || base.length < 12) {
-                output.text = "请填写有效的 HTTPS Gateway 地址"
-                return@button
+    override fun onStop() {
+        prefs.unregisterOnSharedPreferenceChangeListener(this)
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        task?.interrupt()
+        progress?.dismiss()
+        super.onDestroy()
+    }
+
+    override fun onSharedPreferenceChanged(prefs: SharedPreferences?, key: String?) {
+        if (page != Page.SETUP && key in setOf("history", "last_reply", "last_received", "route_error")) render()
+    }
+
+    @Deprecated("Native back navigation")
+    override fun onBackPressed() {
+        if (page == Page.HOME || !settings.registered) finish() else show(Page.HOME)
+    }
+
+    private fun show(next: Page) {
+        page = next
+        render()
+        ui.scroll.scrollTo(0, 0)
+    }
+
+    private fun render(): Unit = with(ui) {
+        content.removeAllViews()
+        if (page != Page.HOME && settings.registered) action(content, "‹  返回首页") { show(Page.HOME) }
+        when (page) {
+            Page.HOME -> home()
+            Page.SETUP -> setup()
+            Page.OPTIONS -> options()
+            Page.HISTORY -> activities(true)
+        }
+    }
+
+    private fun setup() = with(ui) {
+        title("连接设备")
+        val form = card()
+        if (FirebaseApp.getApps(this@MainActivity).isEmpty()) {
+            text(form, "此安装包缺少 Firebase 配置，请使用配置过推送的安装包。", tint = warning)
+            return@with
+        }
+        val url = field(form, "HTTPS 网关地址", settings.gatewayUrl)
+        url.hint = "https://gateway.example.com"
+        val secret = field(form, "注册凭证", secret = true)
+        text(form, "注册凭证只在本次连接时使用。", 13, muted)
+        action(form, "连接设备", true) {
+            val address = url.text.toString()
+            val password = secret.text.toString()
+            fun connect() = runTask("正在连接网关", {
+                FcmRegistration(this@MainActivity, settings).register(address, password)
+            }) {
+                secret.text.clear()
+                show(Page.HOME)
+                enableRemote()
             }
-            settings.gatewayUrl = base
-            settings.replyKey = replyInput.text.toString().trim()
-            refreshStatus()
-            output.text = "连接设置已保存"
-        }
-        button(root, "注册 FCM 设备") {
-            val registrationSecret = registrationInput.text.toString()
-            runNetwork {
-                val result = FcmRegistration(this@MainActivity, settings).register(registrationSecret)
-                runOnUiThread { registrationInput.text.clear() }
-                result
-            }
-        }
-        button(root, "发送端到端测试通知") {
-            runNetwork {
-                GatewayClient(settings).sendTestNotification()
-                "PG Server 已受理测试通知，请检查本机通知与最近记录"
-            }
-        }
-        button(root, "更新 FCM Token / 路由") {
-            runNetwork { FcmRegistration(this@MainActivity, settings).updateToken() }
-        }
-        button(root, "复制设备密钥") { copy("设备密钥") { settings.deviceKey } }
-        val commandKeyLabel = if (BuildConfig.USE_DEVICE_KEY_FOR_COMMANDS) {
-            "复制命令验证密钥（复用设备密钥）"
-        } else {
-            "复制命令签名密钥"
-        }
-        button(root, commandKeyLabel) { copy("命令验证密钥") { settings.commandKey } }
-        button(root, "查看应用签名证书") {
-            output.text = try {
-                SigningIdentity.describe(this)
-            } catch (e: Exception) {
-                "读取签名证书失败：${e.message}"
-            }
+            if (settings.registered) confirm("重新注册设备？",
+                "成功后将替换本机凭据，旧快捷指令失效，待发回执将停止。原网关上的注册不会被删除。", ::connect)
+            else connect()
         }
     }
 
-    private fun buildSecuritySection(root: LinearLayout) {
-        heading(root, "接收与安全", 19f)
-        check(root, "允许后台接收与执行", settings.backgroundEnabled) {
-            settings.backgroundEnabled = it
-            if (!it) stopService(Intent(this, KeepAliveService::class.java))
-            else if (settings.keepAlive) startServiceFromUser()
-            refreshStatus()
-        }
-        check(root, "开机后恢复推送路由同步", settings.autoStart) { settings.autoStart = it }
-        check(root, "增强保活（前台服务及常驻通知）", settings.keepAlive) {
-            settings.keepAlive = it
-            if (it && settings.backgroundEnabled) startServiceFromUser()
-            else stopService(Intent(this, KeepAliveService::class.java))
-        }
-        check(root, "允许签名的远程命令", settings.remoteCommands) { settings.remoteCommands = it }
-        switchCheckbox = check(root, "允许远程 SIM 切换（高风险）", settings.allowSimSwitch) { checked ->
-            if (!checked) {
-                settings.allowSimSwitch = false
-                return@check
-            }
-            AlertDialog.Builder(this)
-                .setTitle("确认远程切卡权限")
-                .setMessage("切换运营商配置可能导致移动网络中断。只有正确签名的命令可触发，但前提是你已安全保存密钥。")
-                .setPositiveButton("授权") { _, _ -> settings.allowSimSwitch = true }
-                .setNegativeButton("取消") { _, _ ->
-                    settings.allowSimSwitch = false
-                    switchingChecked(false)
-                }.show()
-        }
+    private fun readiness() = when {
+        FirebaseApp.getApps(this).isEmpty() -> "缺少推送配置"
+        !settings.hasSender -> "需要更新访问凭据"
+        !settings.backgroundEnabled -> "已暂停接收"
+        settings.routeError -> "推送路由异常"
+        !settings.remoteCommands -> "待授权远程命令"
+        else -> null
+    }
 
-        button(root, "申请通知与电话状态权限") {
-            val needed = mutableListOf<String>()
-            if (android.os.Build.VERSION.SDK_INT >= 33 &&
-                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-            ) needed += Manifest.permission.POST_NOTIFICATIONS
-            if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
-                needed += Manifest.permission.READ_PHONE_STATE
-            }
-            if (needed.isEmpty()) output.text = "权限已具备"
-            else requestPermissions(needed.toTypedArray(), 100)
+    private fun home() = with(ui) {
+        title("Phone Gateway").apply {
+            val logo = getDrawable(R.drawable.ic_gateway)?.apply { setBounds(0, 0, dp(34), dp(34)) }
+            setCompoundDrawables(logo, null, null, null)
+            compoundDrawablePadding = dp(12)
         }
-        button(root, "打开系统电池优化设置") {
-            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        val status = card(hero)
+        val reason = readiness()
+        text(status, "●  ${reason ?: "设备已就绪"}", 21, if (reason == null) mint else Color.rgb(255, 212, 154), true)
+        text(status, settings.gatewayUrl, 14, Color.WHITE)
+        text(status, "最近接收  ${time(settings.lastReceived)}     回报成功  ${time(settings.lastReply)}", 13, mint)
+        if (!settings.hasSender)
+            action(status, "更新访问凭据", tint = Color.WHITE) { tools.rotate() }
+        else if (!settings.remoteCommands && settings.backgroundEnabled)
+            action(status, "允许远程命令", tint = Color.WHITE) { enableRemote() }
+        else if (!settings.backgroundEnabled)
+            action(status, "恢复接收", tint = Color.WHITE) { background(true) }
+        else action(status, "检查连接", tint = Color.WHITE) { checkConnection() }
+
+        val sender = card()
+        text(sender, "发送端", 18, bold = true)
+        text(sender, "在 iPhone 导入后即可查看功能和操作设备。", 14, muted)
+        action(sender, "导出 iOS 快捷指令", true) {
+            val issue = readiness()
+            if (issue != null) notice("暂时无法导出", issue) else tools.export()
         }
-        button(root, "发送本地通知") {
-            NotificationPublisher.show(this, "Phone Gateway", "本地通知显示检查")
-            output.text = "已请求 Android 显示通知（请检查通知权限）"
+        action(sender, "管理访问凭据   ›") { if (settings.hasSender) tools.credentials() else tools.rotate() }
+
+        val device = card()
+        text(device, "设备与权限", 18, bold = true)
+        text(device, "远程 SIM 切换${if (settings.allowSimSwitch) "已授权" else "已关闭"}", 14, muted)
+        action(device, "后台运行与设备设置   ›") { show(Page.OPTIONS) }
+        activities(false)
+    }
+
+    private fun time(at: Long): String {
+        if (at == 0L) return "暂无"
+        val age = System.currentTimeMillis() - at
+        if (age in 0L..59_999L) return "刚刚"
+        return SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(at))
+    }
+
+    private fun activities(all: Boolean) = with(ui) {
+        if (all) title("活动记录")
+        val list = card()
+        if (!all) text(list, "最近活动", 18, bold = true)
+        val rows = history.recent(if (all) 30 else 2)
+        if (all && rows.isNotEmpty()) action(list, "清空记录", tint = warning) {
+            confirm("清空活动记录？", "仅删除这台设备上的显示记录，待发回执和凭据不受影响。") { history.clear() }
+        }
+        if (rows.isEmpty()) text(list, "还没有活动记录", 14, muted)
+        val format = SimpleDateFormat(if (all) "MM-dd HH:mm" else "HH:mm", Locale.getDefault())
+        for (row in rows) {
+            val label = row.label.replace(Regex(" [a-zA-Z0-9._-]{8,}$"), "").take(24)
+            val detail = if (row.detail.trimStart().firstOrNull() in listOf('{', '[')) "已返回查询结果" else row.detail
+            text(list, "${format.format(Date(row.at))}    $label", 15, bold = true)
+            text(list, if (all) detail else detail.substringBefore(" · ").take(32), 13, muted)
+                .maxLines = if (all) 4 else 1
+        }
+        if (!all) action(list, "查看全部   ›") { show(Page.HISTORY) }
+    }
+
+    private fun options() = with(ui) {
+        title("设备设置")
+        val controls = card()
+        toggle(controls, "后台接收", settings.backgroundEnabled, ::background)
+        toggle(controls, "允许远程命令", settings.remoteCommands) {
+            if (it) enableRemote() else { settings.remoteCommands = false; render() }
+        }
+        toggle(controls, "允许远程 SIM 切换", settings.allowSimSwitch) {
+            if (it) confirm("授权远程切卡？", "持有有效凭据的人将能切换运营商配置，可能中断移动网络。") {
+                settings.allowSimSwitch = true
+            } else settings.allowSimSwitch = false
+            render()
+        }
+        toggle(controls, "开机后同步推送路由", settings.autoStart) { settings.autoStart = it }
+        toggle(controls, "常驻通知与前台服务", settings.keepAlive) { settings.keepAlive = it; service() }
+        val access = card()
+        val permissions = buildList {
+            if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
+            add(Manifest.permission.READ_PHONE_STATE)
+        }
+        for (permission in permissions) {
+            val name = if (permission == Manifest.permission.READ_PHONE_STATE) "读取订阅信息" else "显示通知"
+            if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED)
+                text(access, "$name · 已授权", tint = muted)
+            else action(access, "授权$name") { requestPermissions(arrayOf(permission), 100) }
+        }
+        action(access, "系统电池优化   ›") { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+        val advanced = card()
+        settings.replyTiming?.let { text(advanced, it, 13, muted) }
+        action(advanced, "诊断工具   ›") { tools.diagnostics() }
+        action(advanced, "重新连接网关   ›") { show(Page.SETUP) }
+    }
+
+    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(code, permissions, results)
+        render()
+    }
+
+    private fun enableRemote() {
+        confirm("允许签名的远程命令？", "启用后，持有有效凭据的发送端可查询设备信息。远程切卡仍需独立授权。") {
+            settings.remoteCommands = true
+            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 100)
         }
     }
 
-    private fun buildCommandSection(root: LinearLayout) {
-        heading(root, "本地命令控制台", 19f)
-        commandInput = field(root, "例如 /sim list", "/sim list")
-        button(root, "本地执行（无需远程签名）") {
-            val raw = commandInput.text.toString().trim()
-            val parsed = JSONObject(NativeCore.parseLocal(raw))
-            if (parsed.optString("kind") != "command") {
-                output.text = "命令错误：${parsed.optString("message", "无法解析")}"
-                return@button
-            }
-            val args = parsed.getJSONArray("args")
-            val switching = parsed.optString("name") == "sim" &&
-                args.length() >= 2 && args.optString(1) == "switch"
-            if (switching) {
-                AlertDialog.Builder(this)
-                    .setTitle("确认切换 SIM")
-                    .setMessage("将向实体卡发起配置切换，可能导致当前号码暂时失去服务。确定执行？")
-                    .setPositiveButton("执行") { _, _ -> executeLocal(raw, true) }
-                    .setNegativeButton("取消", null).show()
-            } else executeLocal(raw, false)
-        }
-        output = heading(root, "尚未执行命令", 14f)
-        heading(root, "最近记录", 18f)
-        val history = heading(root, settings.recentHistory().ifBlank { "暂无记录" }, 13f)
-        button(root, "刷新记录") {
-            history.text = settings.recentHistory().ifBlank { "暂无记录" }
-            refreshStatus()
-        }
+    private fun background(enabled: Boolean) {
+        settings.backgroundEnabled = enabled
+        if (enabled) TokenSyncWorker.schedule(this)
+        service()
+        render()
     }
 
-    private fun switchingChecked(value: Boolean) {
-        switchCheckbox?.isChecked = value
+    private fun service() {
+        val intent = Intent(this, KeepAliveService::class.java)
+        if (settings.keepAlive && settings.backgroundEnabled) {
+            runCatching { startForegroundService(intent) }.onFailure { notice("无法启动前台服务", "请检查系统后台限制") }
+        } else stopService(intent)
     }
 
-    private fun refreshStatus() {
-        val firebase = try {
-            com.google.firebase.FirebaseApp.getApps(this).isNotEmpty()
-        } catch (_: Exception) {
-            false
-        }
-        val deviceStatus = try {
-            if (settings.deviceKey.isNotBlank()) "已注册" else "未注册"
-        } catch (_: Exception) {
-            "密钥异常"
-        }
-        status.text = "FCM: ${if (firebase) "已配置" else "待配置"} | Gateway: $deviceStatus | 后台: ${if (settings.backgroundEnabled) "开" else "关"}"
+    private fun checkConnection() = runTask("正在检查连接", {
+        FcmRegistration(this, settings).sync(settings.routeError)
+        GatewayClient(settings.connection()).sendTestNotification()
+    }) { toast("网关已受理，请核对最近接收时间") }
+
+    internal fun confirm(title: String, detail: String, yes: () -> Unit) {
+        AlertDialog.Builder(this).setTitle(title).setMessage(detail).setPositiveButton("确认") { _, _ -> yes() }
+            .setNegativeButton("取消", null).setOnDismissListener { if (page != Page.SETUP) render() }.show()
     }
 
-    private fun heading(root: LinearLayout, label: String, size: Float): TextView {
-        val view = TextView(this).apply {
-            text = label
-            textSize = size
-            setPadding(0, 20, 0, 10)
-            setTextIsSelectable(true)
-        }
-        root.addView(view)
-        return view
+    internal fun notice(title: String, message: String) {
+        AlertDialog.Builder(this).setTitle(title).setMessage(message).setPositiveButton("好", null).show()
     }
 
-    private fun field(root: LinearLayout, hintText: String, current: String, password: Boolean = false): EditText {
-        val edit = EditText(this).apply {
-            hint = hintText
-            setText(current)
-            setSingleLine(true)
-            inputType = if (password) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                else InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-        }
-        root.addView(edit, LinearLayout.LayoutParams(-1, -2))
-        return edit
-    }
+    internal fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
 
-    private fun button(root: LinearLayout, label: String, onClick: () -> Unit): Button {
-        val button = Button(this).apply { text = label; setOnClickListener { onClick() } }
-        root.addView(button, LinearLayout.LayoutParams(-1, -2))
-        return button
-    }
-
-    private fun check(root: LinearLayout, label: String, checked: Boolean, listener: (Boolean) -> Unit): CheckBox {
-        val checkbox = CheckBox(this).apply {
-            text = label
-            isChecked = checked
-            setOnCheckedChangeListener { _, state -> listener(state) }
-        }
-        root.addView(checkbox)
-        return checkbox
-    }
-
-    private fun startServiceFromUser() {
-        try {
-            startForegroundService(Intent(this, KeepAliveService::class.java))
-        } catch (e: Exception) {
-            outputOrStatus("无法启动前台服务：${e.message}")
-        }
-    }
-
-    private fun copy(label: String, valueProvider: () -> String) {
-        val value = try {
-            valueProvider()
-        } catch (e: Exception) {
-            outputOrStatus("$label 读取失败：${e.message}")
-            return
-        }
-        if (value.isBlank()) {
-            output.text = "$label 还没有创建"
-            return
-        }
-        val clip = ClipData.newPlainText(label, value)
-        if (android.os.Build.VERSION.SDK_INT >= 33) {
-            clip.description.extras = PersistableBundle().apply {
-                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
-            }
-        }
-        (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(clip)
-        output.text = "$label 已复制，请勿公开或写入仓库"
-    }
-
-    private fun executeLocal(raw: String, switchConfirmed: Boolean) {
-        runNetwork {
-            val command = JSONObject(NativeCore.parseLocal(raw))
-            check(command.optString("kind") == "command") { command.optString("message", "命令解析失败") }
-            val args = command.getJSONArray("args")
-            val tokens = (0 until args.length()).map(args::getString)
-            CommandExecutor(this@MainActivity).execute(
-                command.getString("name"), tokens, switchConfirmed
-            ).also { result -> settings.addHistory("本地命令 $raw", result) }
-        }
-    }
-
-    private fun runNetwork(work: () -> String) {
-        output.text = "处理中…"
-        Thread {
-            val result = try {
-                work()
-            } catch (e: Exception) {
-                "失败：${e.message ?: e.javaClass.simpleName}"
-            }
+    internal fun <T> runTask(title: String, work: () -> T, cancellable: Boolean = false, done: (T) -> Unit) {
+        if (task != null) return toast("上一项操作正在结束，请稍候")
+        progress = AlertDialog.Builder(this).setMessage(title).setCancelable(false)
+            .apply { if (cancellable) setNegativeButton("取消") { _, _ -> task?.interrupt() } }.show()
+        task = Thread {
+            val result = runCatching(work)
+            val thread = Thread.currentThread()
             runOnUiThread {
-                output.text = result
-                refreshStatus()
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                progress?.dismiss()
+                task = null
+                if (!thread.isInterrupted && result.exceptionOrNull() !is InterruptedException)
+                    result.onSuccess(done).onFailure { notice("操作未完成", it.message ?: "请检查网络和权限") }
+                if (page != Page.SETUP) render()
             }
-        }.start()
+        }.also { it.start() }
     }
 
-    private fun outputOrStatus(message: String) {
-        if (::output.isInitialized) output.text = message
-        else status.text = message
+    override fun onRetainNonConfigurationInstance(): Any? = tools.pendingShortcut
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == DeviceTools.SAVE) tools.save(resultCode, data?.data)
     }
 }

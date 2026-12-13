@@ -75,14 +75,17 @@ impl Apns {
         .map_err(|_| "APNs signing failed")?;
 
         // 两个平台的载荷差异只在这一层处理，原始消息始终完整保留。
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "aps": {
-                "alert": { "title": message.title, "body": message.body },
+                "alert": { "title": message.title, "body": message.body.chars().take(512).collect::<String>() },
                 "content-available": 1
             },
             "gateway_content_type": message.content_type,
             "gateway_content": message.raw
         });
+        if let Some(id) = &message.request_id {
+            payload["gateway_request_id"] = id.as_str().into();
+        }
         let bytes = serde_json::to_vec(&payload).map_err(|_| "JSON encoding failed")?;
         if bytes.len() > 4096 {
             return Err("APNs payload exceeds 4096 bytes".into());

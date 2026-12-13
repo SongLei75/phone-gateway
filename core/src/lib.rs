@@ -53,7 +53,7 @@ pub extern "system" fn Java_io_phonegateway_android_core_NativeCore_parseLocal(
 ) -> jstring {
     let result = from_java(&mut env, &raw)
         .and_then(|s| command::parse(&s).map_err(str::to_owned))
-        .map(|cmd| json!({"kind":"command","id":"local","name":cmd.name,"args":cmd.args}));
+        .map(|cmd| json!({"kind":"command","command":cmd}));
     jni_result(
         &mut env,
         result.unwrap_or_else(|e| json!({"kind":"error","message":e})),

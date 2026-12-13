@@ -33,11 +33,10 @@ pub fn parse_incoming(
             .and_then(Value::as_i64)
             .ok_or("missing timestamp")?;
         security::verify(secret, id, timestamp, command, signature, now)?;
-        let parsed = command::parse(command).map_err(str::to_owned)?;
-        return Ok(json!({
-            "kind":"command", "id":id,"name":parsed.name,
-            "args":parsed.args,"timestamp":timestamp
-        }));
+        return Ok(match command::parse(command) {
+            Ok(cmd) => json!({"kind":"command", "id":id, "command":cmd}),
+            Err(error) => json!({"kind":"rejected", "id":id, "message":error}),
+        });
     }
     let title = value
         .get("title")

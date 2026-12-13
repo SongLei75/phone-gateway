@@ -3,77 +3,70 @@ package io.phonegateway.android.transport
 import io.phonegateway.android.core.SettingsStore
 import org.json.JSONObject
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 
-/** Uses only the existing Gateway API; never assumes the server stores results. */
-class GatewayClient(private val settings: SettingsStore) {
-    private fun connection(path: String, method: String): HttpURLConnection {
-        val base = settings.gatewayUrl
-        require(base.startsWith("https://") && URL(base).host.isNotBlank()) {
-            "Gateway 地址必须是 HTTPS"
-        }
-        return (URL("$base$path").openConnection() as HttpURLConnection).apply {
-            requestMethod = method
-            connectTimeout = 9000
-            readTimeout = 12000
-            setRequestProperty("Content-Type", "application/json")
-            instanceFollowRedirects = false
+/** Bind address and credentials once. A pending operation never follows a settings change. */
+class GatewayClient(private val base: String, private val key: String = "") {
+    constructor(connection: SettingsStore.Connection) : this(connection.url, connection.key)
+
+    init {
+        val uri = URI(base)
+        require(uri.scheme == "https" && !uri.host.isNullOrBlank() && uri.userInfo == null &&
+            uri.rawQuery == null && uri.rawFragment == null) { "请填写有效的 HTTPS 网关地址" }
+    }
+
+    private fun request(path: String, method: String, body: JSONObject, secret: String? = null): Pair<Int, String> {
+        val connection = URL("$base$path").openConnection() as HttpURLConnection
+        return try {
+            with(connection) {
+                requestMethod = method
+                connectTimeout = 9000
+                readTimeout = 12000
+                instanceFollowRedirects = false
+                setRequestProperty("Content-Type", "application/json")
+                if (secret != null) setRequestProperty("X-Registration-Secret", secret)
+                else {
+                    require(key.matches(Regex("pg_[0-9a-f]{64}"))) { "设备尚未注册" }
+                    setRequestProperty("Authorization", "Bearer $key")
+                }
+                doOutput = true
+                outputStream.use { it.write(body.toString().toByteArray()) }
+                val status = responseCode
+                val stream = if (status in 200..299) inputStream else errorStream
+                status to stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            }
+        } finally {
+            connection.disconnect()
         }
     }
 
-    private fun HttpURLConnection.send(body: JSONObject): Pair<Int, String> {
-        doOutput = true
-        outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-        val status = responseCode
-        val stream = if (status in 200..299) inputStream else errorStream
-        val result = stream?.bufferedReader()?.use { it.readText() } ?: ""
-        disconnect()
-        return status to result
+    fun register(secret: String, token: String): JSONObject {
+        require(secret.isNotBlank() && token.isNotBlank()) { "请输入注册凭证" }
+        val (status, response) = request("/devices", "POST", destination(token), secret)
+        check(status == 201) { "设备注册失败（HTTP $status）" }
+        return JSONObject(response)
     }
 
-    fun register(registrationSecret: String, token: String): String {
-        require(registrationSecret.isNotBlank() && token.isNotBlank()) { "注册凭证或 FCM Token 为空" }
-        val connection = connection("/devices", "POST")
-        connection.setRequestProperty("X-Registration-Secret", registrationSecret)
-        val (status, response) = connection.send(JSONObject().put("platform", "fcm").put("token", token))
-        check(status == 201) { "Gateway 注册失败：HTTP $status" }
-        val key = JSONObject(response).getString("device_key")
-        settings.deviceKey = key
-        settings.lastFcmToken = token
-        return key
+    fun rotate(token: String): JSONObject {
+        val (status, response) = request("/devices/rotate", "POST", destination(token))
+        check(status == 200) { "凭据更新失败（HTTP $status），请检查推送路由或重新注册" }
+        return JSONObject(response)
     }
+
+    private fun destination(token: String) = JSONObject().put("platform", "fcm").put("token", token)
 
     fun updateToken(token: String) {
-        val key = settings.deviceKey
-        require(key.startsWith("pg_")) { "设备尚未注册" }
-        val (status, _) = connection("/devices/$key", "PUT")
-            .send(JSONObject().put("platform", "fcm").put("token", token))
-        check(status == 204) { "Gateway 更新 Token 失败：HTTP $status" }
-        settings.lastFcmToken = token
+        val (status, _) = request("/devices", "PUT", destination(token))
+        check(status == 204) { "路由同步失败（HTTP $status）" }
     }
 
-    /** End-to-end push check using this device's existing registration; no key export. */
     fun sendTestNotification() {
-        val key = settings.deviceKey
-        require(key.startsWith("pg_")) { "设备尚未注册" }
-        val connection = connection("/push", "POST")
-        connection.setRequestProperty("Authorization", "Bearer $key")
-        val message = JSONObject()
-            .put("title", "Phone Gateway 推送自测")
-            .put("body", "PG Server 已通过系统推送渠道发送测试消息")
-        val (status, _) = connection.send(message)
-        check(status == 202) { "推送自测未被服务端受理：HTTP $status" }
+        val message = JSONObject().put("title", "Phone Gateway").put("body", "推送检查成功，设备已收到消息")
+        val (status, _) = request("/push", "POST", message)
+        check(status == 202) { "网关未受理推送（HTTP $status）" }
     }
 
-    fun sendResult(commandId: String, result: String) {
-        val replyKey = settings.replyKey
-        if (replyKey.isBlank()) return
-        val connection = connection("/push", "POST")
-        connection.setRequestProperty("Authorization", "Bearer $replyKey")
-        val message = JSONObject().put("type", "notification")
-            .put("title", "Phone Gateway 命令结果")
-            .put("body", "$commandId: $result".take(1700))
-        val (status, _) = connection.send(message)
-        check(status == 202) { "结果推送失败：HTTP $status" }
-    }
+    fun sendResult(commandId: String, result: String) =
+        request("/commands/$commandId/result", "POST", JSONObject().put("result", result)).first
 }

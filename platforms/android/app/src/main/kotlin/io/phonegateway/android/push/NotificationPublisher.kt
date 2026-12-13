@@ -26,7 +26,7 @@ object NotificationPublisher {
         )
     }
 
-    fun create(context: Context, title: String, body: String, ongoing: Boolean = false): Notification {
+    fun create(context: Context, title: String, body: String, ongoing: Boolean = false, grouped: Boolean = false): Notification {
         init(context)
         val intent = PendingIntent.getActivity(
             context, 0, Intent(context, MainActivity::class.java),
@@ -38,17 +38,19 @@ object NotificationPublisher {
             .setContentText(body.take(220))
             .setStyle(Notification.BigTextStyle().bigText(body.take(1500)))
             .setContentIntent(intent)
+            .setOnlyAlertOnce(grouped)
             .setOngoing(ongoing)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setAutoCancel(!ongoing)
             .build()
     }
 
-    fun show(context: Context, title: String, body: String) {
+    fun show(context: Context, title: String, body: String, grouped: Boolean = false) {
         if (Build.VERSION.SDK_INT >= 33 &&
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) return
         context.getSystemService(NotificationManager::class.java)
-            .notify((System.nanoTime() and 0x7FFFFFFF).toInt(), create(context, title, body))
+            .notify(if (grouped) 1002 else (System.nanoTime() and 0x7FFFFFFF).toInt(),
+                create(context, title, body, grouped = grouped))
     }
 }

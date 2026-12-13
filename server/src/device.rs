@@ -58,11 +58,24 @@ impl DeviceInput {
     }
 }
 
+#[derive(Serialize)]
+pub struct Credentials {
+    device_key: String,
+    sender_key: String,
+    platform: Platform,
+}
+
+fn token(prefix: &str) -> String {
+    let mut bytes = [0u8; 32];
+    fill(&mut bytes).expect("OS secure randomness unavailable");
+    format!("{prefix}{}", hex::encode(bytes))
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
 }
 
-fn key_digest(key: &str) -> String {
+pub fn key_digest(key: &str) -> String {
     hex::encode(Sha256::digest(key.as_bytes()))
 }
 
@@ -98,10 +111,15 @@ impl Store {
         }
         conn.execute_batch(
             "PRAGMA busy_timeout=2000;
+             PRAGMA foreign_keys=ON;
              CREATE TABLE IF NOT EXISTS devices (
                  key_hash TEXT PRIMARY KEY,
                  platform TEXT NOT NULL,
                  destination TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS senders (
+                 sender_hash TEXT PRIMARY KEY,
+                 device_hash TEXT UNIQUE NOT NULL REFERENCES devices(key_hash) ON DELETE CASCADE
              );",
         )?;
         Ok(Self {
@@ -109,32 +127,68 @@ impl Store {
         })
     }
 
-    pub fn register(&self, device: &DeviceInput) -> Result<String, rusqlite::Error> {
-        let mut bytes = [0u8; 32];
-        fill(&mut bytes).expect("OS secure randomness unavailable");
-        let key = format!("pg_{}", hex::encode(bytes));
-        let guard = self.conn.lock().expect("database mutex poisoned");
-        guard.execute(
+    // Rotation requires both the current device credential and its exact push destination.
+    pub fn issue(
+        &self,
+        device: &DeviceInput,
+        replace: Option<&str>,
+    ) -> rusqlite::Result<Option<Credentials>> {
+        let keys = Credentials {
+            device_key: token("pg_"),
+            sender_key: token("pgs_"),
+            platform: device.platform,
+        };
+        let mut guard = self.conn.lock().expect("database mutex poisoned");
+        let tx = guard.transaction()?;
+        if let Some(old) = replace {
+            let deleted = tx.execute(
+                "DELETE FROM devices WHERE key_hash=?1 AND platform=?2 AND destination=?3",
+                params![key_digest(old), device.platform.as_str(), device.token],
+            )?;
+            if deleted == 0 {
+                return Ok(None);
+            }
+        }
+        let hash = key_digest(&keys.device_key);
+        tx.execute(
             "INSERT INTO devices (key_hash, platform, destination) VALUES (?1, ?2, ?3)",
-            params![key_digest(&key), device.platform.as_str(), device.token],
+            params![hash, device.platform.as_str(), device.token],
         )?;
-        Ok(key)
+        tx.execute(
+            "INSERT INTO senders (sender_hash, device_hash) VALUES (?1, ?2)",
+            params![key_digest(&keys.sender_key), hash],
+        )?;
+        tx.commit()?;
+        Ok(Some(keys))
+    }
+
+    pub fn sender(&self, key: &str) -> rusqlite::Result<Option<(String, DeviceInput)>> {
+        let guard = self.conn.lock().expect("database mutex poisoned");
+        guard.query_row(
+            "SELECT platform, destination, key_hash FROM senders JOIN devices ON device_hash=key_hash WHERE sender_hash=?1",
+            params![key_digest(key)], |row| Ok((row.get(2)?, Self::route(row)?)),
+        ).optional()
+    }
+
+    fn route(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceInput> {
+        let platform: String = row.get(0)?;
+        Ok(DeviceInput {
+            platform: Platform::parse(&platform).ok_or(rusqlite::Error::InvalidQuery)?,
+            token: row.get(1)?,
+        })
     }
 
     pub fn lookup(&self, key: &str) -> Result<Option<DeviceInput>, rusqlite::Error> {
+        self.lookup_hash(&key_digest(key))
+    }
+
+    pub fn lookup_hash(&self, hash: &str) -> Result<Option<DeviceInput>, rusqlite::Error> {
         let guard = self.conn.lock().expect("database mutex poisoned");
         guard
             .query_row(
                 "SELECT platform, destination FROM devices WHERE key_hash=?1",
-                params![key_digest(key)],
-                |row| {
-                    let platform: String = row.get(0)?;
-                    Ok(DeviceInput {
-                        platform: Platform::parse(&platform)
-                            .ok_or(rusqlite::Error::InvalidQuery)?,
-                        token: row.get(1)?,
-                    })
-                },
+                params![hash],
+                Self::route,
             )
             .optional()
     }

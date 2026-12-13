@@ -3,6 +3,7 @@ mod channels;
 mod config;
 mod device;
 mod push;
+mod tasks;
 
 use std::{error::Error, sync::Arc};
 
@@ -15,6 +16,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         devices,
         delivery,
         registration_secret: config.registration_secret,
+        tasks: tasks::Tasks::new(),
     });
     let listener = tokio::net::TcpListener::bind(&config.bind_addr).await?;
     println!("phone-gateway listening on {}", listener.local_addr()?);

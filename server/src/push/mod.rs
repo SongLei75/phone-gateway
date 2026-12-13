@@ -11,6 +11,7 @@ use serde_json::Value;
 use std::time::Duration;
 
 pub struct Message {
+    pub request_id: Option<String>,
     pub raw: String,
     pub content_type: String,
     pub title: String,
@@ -42,10 +43,11 @@ impl Message {
             _ => return Err("unsupported content type"),
         };
         Ok(Self {
+            request_id: None,
             raw,
             content_type: content_type.into(),
             title: title.chars().take(80).collect(),
-            body: body.chars().take(512).collect(),
+            body, // Channel adapters decide their own display limits.
         })
     }
 }

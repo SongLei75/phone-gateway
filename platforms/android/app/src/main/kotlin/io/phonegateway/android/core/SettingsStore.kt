@@ -18,9 +18,50 @@ import javax.crypto.spec.GCMParameterSpec
 class SettingsStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("gateway_settings", Context.MODE_PRIVATE)
 
-    var gatewayUrl: String
-        get() = prefs.getString("gateway_url", "") ?: ""
-        set(value) { prefs.edit().putString("gateway_url", value.trimEnd('/')).apply() }
+    val gatewayUrl: String get() = prefs.getString("gateway_url", "").orEmpty()
+    val registration: String get() = prefs.getString("registration", "").orEmpty()
+    val registered get() = prefs.contains("secure_device_key")
+    val hasSender get() = prefs.contains("secure_sender_key")
+    val senderKey get() = readSecret("sender_key").orEmpty()
+    val hasShortcut get() = prefs.contains("secure_shortcut_key")
+    val lastReply get() = prefs.getLong("last_reply", 0)
+    val lastReceived get() = prefs.getLong("last_received", 0)
+    val routeError get() = prefs.getBoolean("route_error", false)
+
+    fun received() = prefs.edit().putLong("last_received", System.currentTimeMillis()).apply()
+    val replyTiming get() = prefs.getString("reply_timing", null)
+    fun replied(delay: Long, duration: Long) = prefs.edit()
+        .putString("reply_timing", "回执调度 ${delay}ms · 回报 ${duration}ms")
+        .putLong("last_reply", System.currentTimeMillis()).apply()
+
+    data class Connection(val url: String, val key: String, val registration: String)
+    fun connection() = synchronized(credentialsLock) { Connection(gatewayUrl, deviceKey, registration) }
+
+    fun saveRegistration(url: String, credentials: JSONObject, token: String, rotation: Boolean = false) =
+        synchronized(credentialsLock) {
+        val key = credentials.getString("device_key")
+        val sender = credentials.getString("sender_key")
+        check(sender.matches(Regex("pgs_[0-9a-f]{64}"))) { "发送凭据无效" }
+        check(key.matches(Regex("pg_[0-9a-f]{64}"))) { "设备凭据无效" }
+        val edit = prefs.edit().putString("gateway_url", url)
+            .putString("secure_device_key", encrypt(key))
+            .putString("secure_sender_key", encrypt(sender))
+            .putString("secure_last_fcm_token", encrypt(token))
+            .putString("registration", java.util.UUID.randomUUID().toString())
+            .remove("route_error").remove("last_received").remove("last_reply").remove("reply_timing")
+        if (registered) {
+            edit.remove("secure_shortcut_key").remove("secure_command_key")
+            if (!rotation) edit.putBoolean("commands", false).putBoolean("switch", false)
+        }
+        check(edit.commit()) { "无法保存设备注册信息" }
+    }
+
+    fun recordSync(id: String, token: String?) = synchronized(credentialsLock) {
+        if (id != registration) return@synchronized
+        val edit = prefs.edit().putBoolean("route_error", token == null)
+        if (token != null) edit.putString("secure_last_fcm_token", encrypt(token))
+        check(edit.commit())
+    }
 
     var backgroundEnabled: Boolean
         get() = prefs.getBoolean("background", true)
@@ -42,35 +83,32 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean("switch", false)
         set(value) { prefs.edit().putBoolean("switch", value).apply() }
 
-    var deviceKey: String
-        get() = readSecret("device_key").orEmpty()
-        set(value) = writeSecret("device_key", value)
+    val deviceKey get() = readSecret("device_key").orEmpty()
+    val lastFcmToken get() = readSecret("last_fcm_token").orEmpty()
 
-    var replyKey: String
-        get() = readSecret("reply_key").orEmpty()
-        set(value) = writeSecret("reply_key", value)
+    fun verificationKey(id: String): String = when {
+        id.startsWith("sc-") -> readSecret("shortcut_key").orEmpty()
+        BuildConfig.USE_DEVICE_KEY_FOR_COMMANDS -> senderKey.removePrefix("pgs_")
+        else -> readSecret("command_key").orEmpty()
+    }
 
-    var lastFcmToken: String
-        get() = readSecret("last_fcm_token").orEmpty()
-        set(value) = writeSecret("last_fcm_token", value)
+    fun commandKey() = if (BuildConfig.USE_DEVICE_KEY_FOR_COMMANDS) senderKey.removePrefix("pgs_")
+        else getOrCreate("command_key")
 
-    val commandKey: String
-        get() {
-            if (BuildConfig.USE_DEVICE_KEY_FOR_COMMANDS) {
-                return deviceKey.removePrefix("pg_")
-                    .takeIf { it.matches(Regex("[0-9a-f]{64}")) } ?: ""
-            }
-            val existing = readSecret("command_key")
-            if (existing != null) return existing
-            check(!prefs.contains("secure_command_key")) {
-                "已保存的命令签名密钥无法解密；原数据未修改，拒绝自动生成新密钥。请检查 Android Keystore 状态。"
-            }
-            val bytes = ByteArray(32)
-            SecureRandom().nextBytes(bytes)
-            val key = bytes.joinToString("") { "%02x".format(it) }
-            writeSecret("command_key", key)
-            return key
-        }
+    fun shortcutKey() = getOrCreate("shortcut_key")
+
+    private fun getOrCreate(name: String): String = synchronized(credentialsLock) {
+        readSecret(name)?.let { return it }
+        val bytes = ByteArray(32)
+        SecureRandom().nextBytes(bytes)
+        val value = bytes.joinToString("") { "%02x".format(it) }
+        check(prefs.edit().putString("secure_$name", encrypt(value)).commit())
+        value
+    }
+
+    fun revokeShortcutKey() = synchronized(credentialsLock) {
+        check(prefs.edit().remove("secure_shortcut_key").commit()) { "未能撤销快捷指令" }
+    }
 
     private fun key(createIfMissing: Boolean): SecretKey {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -89,33 +127,31 @@ class SettingsStore(context: Context) {
         }
     }
 
-    private fun readSecret(name: String): String? {
-        val stored = try {
-            prefs.getString("secure_$name", null)
-        } catch (_: Exception) {
-            return null
-        } ?: return null
-        return try {
-            val bytes = Base64.decode(stored, Base64.NO_WRAP)
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, key(createIfMissing = false), GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
-            cipher.doFinal(bytes.copyOfRange(12, bytes.size)).toString(Charsets.UTF_8)
-        } catch (_: Exception) {
-            // Keep unreadable ciphertext intact; commandKey checks presence before generating.
-            null
-        }
-    }
-
-    private fun writeSecret(name: String, value: String) {
-        if (value.isBlank()) {
-            prefs.edit().remove("secure_$name").commit()
-            return
-        }
+    private fun encrypt(value: String): String {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key(createIfMissing = true))
         val bytes = cipher.iv + cipher.doFinal(value.toByteArray(Charsets.UTF_8))
-        check(prefs.edit().putString("secure_$name", Base64.encodeToString(bytes, Base64.NO_WRAP)).commit())
+        return Base64.encodeToString(bytes, Base64.NO_WRAP)
     }
+
+    private fun decrypt(value: String): String {
+        val bytes = Base64.decode(value, Base64.NO_WRAP)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key(createIfMissing = false), GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
+        return cipher.doFinal(bytes.copyOfRange(12, bytes.size)).toString(Charsets.UTF_8)
+    }
+
+    /** Encrypt in the existing Android Keystore before persisting reply WorkManager data. */
+    fun sealReply(result: String): String = encrypt(result)
+
+    fun openReply(sealed: String): String = decrypt(sealed)
+
+    private fun readSecret(name: String): String? =
+        prefs.getString("secure_$name", null)?.let {
+            try { decrypt(it) } catch (e: Exception) {
+                throw IllegalStateException("无法解密本机凭据，已保留原数据", e)
+            }
+        }
 
     /** Persist a replay identifier for longer than the accepted 180-second signature window. */
     fun rememberCommand(id: String): Boolean {
@@ -138,27 +174,8 @@ class SettingsStore(context: Context) {
         }
     }
 
-    fun addHistory(label: String, result: String) {
-        synchronized(processedLock) {
-            val old = JSONArray(prefs.getString("history", "[]") ?: "[]")
-            val safeResult = result.replace(Regex("[0-9]{14,}"), "[标识已隐藏]")
-            val safeLabel = label.replace(Regex("[0-9]{14,}"), "[标识已隐藏]")
-            val next = JSONArray()
-            next.put(JSONObject().put("at", System.currentTimeMillis()).put("label", safeLabel.take(80)).put("result", safeResult.take(350)))
-            for (i in 0 until minOf(29, old.length())) next.put(old.getJSONObject(i))
-            prefs.edit().putString("history", next.toString()).apply()
-        }
-    }
-
-    fun recentHistory(): String {
-        val items = JSONArray(prefs.getString("history", "[]") ?: "[]")
-        return (0 until items.length()).joinToString("\n") {
-            val item = items.getJSONObject(it)
-            "${item.optString("label")}：${item.optString("result")}"
-        }
-    }
-
     companion object {
+        private val credentialsLock = Any()
         private val processedLock = Any()
     }
 }
