@@ -1,5 +1,5 @@
 // Self-contained SHA-256/HMAC-SHA256 for a local data: HTML page in Apple Shortcuts.
-// No network or external JavaScript libraries. Exporter substitutes only the key marker.
+// Loaded offline alongside the bundled ChaCha20-Poly1305 implementation.
 function sha256(input) {
   const k = [
     0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
@@ -56,14 +56,34 @@ function hmac(key, data) {
   const hash = sha256(a), b = new Uint8Array(96); b.set(outer); b.set(hash,64);
   return Array.from(sha256(b), x => x.toString(16).padStart(2,'0')).join('');
 }
-(function () {
-  try {
-    const command = new TextDecoder().decode(Uint8Array.from(atob('__PG_COMMAND_B64__'), c => c.charCodeAt(0))).trim();
-    const parts = command.trim().split(/\s+/);
-    if (new TextEncoder().encode(command).length > 1024 || /[\r\n\x00]/.test(command) || !/^\/[a-z-]+$/.test(parts[0]) || parts.length > 13 || parts.slice(1).some(x => new TextEncoder().encode(x).length > 160)) throw Error('Invalid PG command');
-    const id = 'sc-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2,12);
-    const timestamp = Math.floor(Date.now()/1000);
-    const signature = hmac(fromHex('__PG_SHORTCUT_KEY__'), new TextEncoder().encode(id+'\n'+timestamp+'\n'+command));
-    document.body.textContent = JSON.stringify({type:'command',id,timestamp,command,signature});
-  } catch (err) { document.body.textContent = JSON.stringify({error:String(err.message || err)}); }
-})();
+
+const utf8 = text => new TextEncoder().encode(text);
+const decode = encoded => Uint8Array.from(atob(encoded.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+const text = encoded => new TextDecoder('utf-8', {fatal:true}).decode(decode(encoded));
+const encode = bytes => btoa(String.fromCharCode(...bytes)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/, '');
+const key = fromHex('__PG_SHORTCUT_KEY__');
+
+function cipher(direction, nonce, id) {
+  const subkey = fromHex(hmac(key, utf8('pg/v1/' + direction)));
+  return PGCrypto.chacha20poly1305(subkey, nonce, utf8(id));
+}
+
+function sign(command, sealed) {
+  checkedCommand(command);
+  const id = 'sc-' + encode(crypto.getRandomValues(new Uint8Array(16)));
+  const timestamp = Math.floor(Date.now()/1000);
+  if (sealed) {
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const encrypted = cipher('request', nonce, id).encrypt(utf8(command));
+    command = 'pg1.' + encode([...nonce, ...encrypted]);
+  }
+  const signature = hmac(key, utf8(id+'\n'+timestamp+'\n'+command));
+  return {type:'command', id, timestamp, command, signature};
+}
+
+function openResult(id, encoded) {
+  if (!encoded.startsWith('pg1.')) throw Error('missing envelope');
+  const bytes = decode(encoded.slice(4));
+  const plain = cipher('result', bytes.slice(0,12), id).decrypt(bytes.slice(12));
+  return JSON.parse(new TextDecoder().decode(plain));
+}

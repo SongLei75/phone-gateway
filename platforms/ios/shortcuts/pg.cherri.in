@@ -2,8 +2,7 @@
 #include 'actions/crypto'
 #include 'actions/web'
 
-// Within the outer command repeat, nested Repeat Item variables can resolve empty.
-// Read JSON list items explicitly by 1-based index, then coerce to Dictionary.
+// Cherri 2.4.0 needs explicit dictionary coercion for items in nested loops.
 action 'getvalueforkey' repeatField(variable input: 'WFInput', text key: 'WFDictionaryKey'): variable {
     "WFGetDictionaryValueType": "Value"
 }
@@ -11,191 +10,67 @@ action 'getvalueforkey' repeatField(variable input: 'WFInput', text key: 'WFDict
 @server = "__PG_GATEWAY_URL__"
 @auth = "Bearer __PG_SENDER_KEY__"
 @html = "__PG_HTML_TEXT__"
-@command = "/capabilities"
-@stage = "capabilities"
+@command = "__WIRE_CAPABILITIES__"
+@activeActions = ""
+@collected = ""
 
-repeat step for 4 {
-    @encoded = base64Encode(@command)
-    @htmlWithCommand = replaceText("__PG_COMMAND_B64__", @encoded, @html)
-    @pageData = base64Encode(@htmlWithCommand)
-    @page = "data:text/html;base64,{@pageData}"
-    @pageURL = url(@page)
-    @response = getWebpageContents(@pageURL)
-    @responseText = getText(@response)
-    @signed = getDictionary(@responseText)
-    @requestId = "{@signed['id']}"
-    @requestTimestamp = "{@signed['timestamp']}"
-    @requestSignature = "{@signed['signature']}"
-    if !@requestId {
-        alert("签名网页未生成请求 ID", "PG 无法发送")
-        stop()
-    }
-    if !@requestTimestamp {
-        alert("命令缺少时间戳", "PG 无法发送")
-        stop()
-    }
-    if !@requestSignature {
-        alert("命令签名失败", "PG 无法发送")
-        stop()
-    }
-    @endpoint = "{@server}/commands/{@requestId}"
-    @rawReply = jsonRequest(@endpoint, "POST", {"type":"command", "id":"{@signed['id']}", "timestamp":"{@signed['timestamp']}", "command":"{@signed['command']}", "signature":"{@signed['signature']}"}, {"Authorization":"{@auth}", "Content-Type":"application/json"})
-    @reply = getDictionary(@rawReply)
-    @status = "{@reply['status']}"
-    if @status == "pending" {
-        @polled = downloadURL("{@endpoint}?wait=15", {"Authorization":"{@auth}"})
-        @reply = getDictionary(@polled)
-        @status = "{@reply['status']}"
-    }
-    if @status != "done" {
-        alert("设备未确认完成。为避免重复执行，不会自动重新发送命令。", "PG 等待超时")
-        stop()
-    }
-    @resultText = "{@reply['result']}"
-    if !@resultText {
-        alert("设备没有返回数据", "PG 无结果")
-        stop()
-    }
-    @data = getDictionary(@resultText)
-    @outcome = "{@data['outcome']}"
-    if @outcome == "error" {
-        alert("{@data['message']}", "PG 操作失败")
-        stop()
-    }
-    if @outcome != "ok" {
-        alert("设备返回的结果无法识别，请核对客户端版本", "PG 无法继续")
-        stop()
-    }
-    if @stage == "switch" {
-        show("切换结果：{@data['message']}")
-        stop()
-    }
-    @commands: array
+// Normal actions stop immediately. Only a verified list response can advance a page.
+repeat step for __WIRE_FLOW_STEPS__ {
+    @showMenu = "yes"
     @labels: array
+    @commands: array
     @title = "选择操作"
-
-    if @stage == "capabilities" {
-        @title = "选择功能"
-        @modules = getValue(@data, "modules")
-        @moduleCount = count(@modules, "Items")
-        @moduleIndex = 1
-        repeat moduleStep for @moduleCount {
-            @module = getListItem(@modules, @moduleIndex)
-            @moduleNameRaw = repeatField(@module.dictionary, "name")
-            @moduleIdRaw = repeatField(@module.dictionary, "id")
-            @moduleName = "{@moduleNameRaw}"
-            @moduleId = "{@moduleIdRaw}"
-            if @moduleId == "sim" {
-                @commands += "/sim slots"
+    @view = "local"
+    if @command == "smsMenu" {
+        // @part sms-menu
+    } else {
+        if @command beginsWith "page " {
+            @localPage = replaceText("^page ", "", @command, true, true)
+            @data = getDictionary(@localPage)
+        } else {
+            // @part transport
+        }
+        @outcome = "{@data['outcome']}"
+        if @outcome == "error" {
+            alert("{@collected}{@data['message']}", "PG 操作失败")
+            stop()
+        }
+        if @outcome != "ok" {
+            alert("{@collected}设备返回的结果无法识别，请核对客户端版本", "PG 无法继续")
+            stop()
+        }
+        if @command == "__WIRE_CAPABILITIES__" {
+            // @part modules
+        } else {
+            if @view == "plain" {
+                show("{@data['message']}")
+                stop()
+            }
+            @kind = "{@data['kind']}"
+            if @kind == "message" {
+                show("{@collected}{@data['message']}")
+                stop()
+            }
+            if @kind == "more" {
+                @collected = "{@collected}{@data['message']}"
+                @command = "{@data['next']}"
+                @showMenu = "no"
             } else {
-                @commands += "unsupported"
-            }
-            @labels += @moduleName
-            @moduleIndex += 1
-        }
-    } else {
-        if @stage == "slots" {
-            @title = "选择 SIM 卡"
-            @slots = getValue(@data, "slots")
-            @index = 1
-            @slotCount = count(@slots, "Items")
-            repeat slotStep for @slotCount {
-                @slot = getListItem(@slots, @index)
-                @numberRaw = repeatField(@slot.dictionary, "slot")
-                @stateRaw = repeatField(@slot.dictionary, "state")
-                @slotNumber = "{@numberRaw}"
-                @slotState = "{@stateRaw}"
-                if @slotState == "READY" {
-                    @slotLabel = "SIM 卡 {@index} · 已就绪"
-                    @commands += "/sim {@slotNumber} list"
-                } else {
-                    if @slotState == "LOADED" {
-                        @slotLabel = "SIM 卡 {@index} · 已就绪"
-                        @commands += "/sim {@slotNumber} list"
-                    } else {
-                        if @slotState == "ABSENT" {
-                            @slotLabel = "SIM 卡 {@index} · 未插卡"
-                            @commands += "empty"
-                        } else {
-                            @slotLabel = "SIM 卡 {@index} · 不可用"
-                            @commands += "empty"
-                        }
-                    }
+                if @kind != "menu" {
+                    alert("{@collected}菜单数据无效", "PG 无法继续")
+                    stop()
                 }
-                @labels += @slotLabel
-                @index += 1
-            }
-        } else {
-            if @stage == "profiles" {
-                @title = "选择运营商配置"
-                @slotRaw = getValue(@data, "slot")
-                @slotNumber = "{@slotRaw}"
-                @profiles = getValue(@data, "profiles")
-                @index = 1
-                @profileCount = count(@profiles, "Items")
-                repeat profileStep for @profileCount {
-                    @profile = getListItem(@profiles, @index)
-                    @idRaw = repeatField(@profile.dictionary, "id")
-                    @nameRaw = repeatField(@profile.dictionary, "name")
-                    @stateRaw = repeatField(@profile.dictionary, "status")
-                    @iccid = "{@idRaw}"
-                    @profileName = "{@nameRaw}"
-                    @profileState = "{@stateRaw}"
-                    if @profileState == "active" {
-                        @profileLabel = "使用中 · {@profileName} ({@index})"
-                        @commands += "active"
-                    } else {
-                        @profileLabel = "切换到 · {@profileName} ({@index})"
-                        @commands += "/sim {@slotNumber} switch {@iccid}"
-                    }
-                    @labels += @profileLabel
-                    @index += 1
-                }
+                @title = "{@data['title']}"
+                @labels = getValue(@data, "labels")
+                @commands = getValue(@data, "commands")
             }
         }
     }
-    @commands += "stop"
-    @labels += "取消"
-    @chosen = chooseFromList(@labels, "{@title}")
-    @chosenLabel = "{@chosen}"
-    @nextCommand = ""
-    @choiceIndex = 1
-    @choiceCount = count(@labels, "Items")
-    repeat choiceStep for @choiceCount {
-        @labelItem = getListItem(@labels, @choiceIndex)
-        @labelText = "{@labelItem}"
-        if @labelText == @chosenLabel {
-            @commandItem = getListItem(@commands, @choiceIndex)
-            @nextCommand = "{@commandItem}"
-        }
-        @choiceIndex += 1
-    }
-    if !@nextCommand {
-        stop()
-    }
-    if @nextCommand == "stop" {
-        stop()
-    }
-    if @nextCommand == "unsupported" {
-        show("此功能尚未提供 iOS 快捷指令操作流程")
-        stop()
-    }
-    if @nextCommand == "empty" {
-        show("该卡槽没有可访问的卡片配置")
-        stop()
-    }
-    if @nextCommand == "active" {
-        show("这张配置已处于启用状态")
-        stop()
-    }
-    @command = @nextCommand
-    if @stage == "capabilities" {
-        @stage = "slots"
-    } else {
-        if @stage == "slots" {
-            @stage = "profiles"
-        } else {
-            @stage = "switch"
-        }
+    if @showMenu == "yes" {
+        // @part choose
+        // @part select-module
+        @command = @nextCommand
+        // @part sms-input
     }
 }
+alert("{@collected}查询超过安全页数，已停止。", "PG 无法继续")

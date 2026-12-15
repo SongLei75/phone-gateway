@@ -13,6 +13,7 @@ import io.phonegateway.android.ui.MainActivity
 
 object NotificationPublisher {
     const val ONGOING_ID = 1001
+    const val SMS_READ_ID = 1003
     private const val CHANNEL = "phone_gateway_messages"
     private const val ONGOING_CHANNEL = "phone_gateway_service"
 
@@ -45,12 +46,12 @@ object NotificationPublisher {
             .build()
     }
 
-    fun show(context: Context, title: String, body: String, grouped: Boolean = false) {
+    fun show(context: Context, title: String, body: String, grouped: Boolean = false, notificationId: Int? = null) {
         if (Build.VERSION.SDK_INT >= 33 &&
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) return
         context.getSystemService(NotificationManager::class.java)
-            .notify(if (grouped) 1002 else (System.nanoTime() and 0x7FFFFFFF).toInt(),
+            .notify(notificationId ?: if (grouped) 1002 else (System.nanoTime() and 0x7FFFFFFF).toInt(),
                 create(context, title, body, grouped = grouped))
     }
 }

@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Developer-only: compile one credential-free iOS Shortcuts plist asset with Cherri."""
 import argparse
+import json
 import plistlib
+import re
 import subprocess
 import tempfile
 from pathlib import Path
+from textwrap import indent
 
 ROOT = Path(__file__).resolve().parent
 ASSET = ROOT.parents[1] / "android/app/src/main/assets/pg-control.plist"
@@ -14,9 +17,19 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--cherri", required=True, help="Path to installed Cherri compiler")
     args = parser.parse_args()
-    js = (ROOT / "hmac.js").read_text()
-    html = "<!doctype html><html><body><script>" + js + "</script></body></html>"
-    source = (ROOT / "pg.cherri.in").read_text()
+    protocol = ROOT.parents[2] / "core/protocol"
+    wire = json.loads((protocol / "wire.json").read_text())
+    protocol_js = (protocol / "wire.js").read_text()
+    scripts = ("chacha20poly1305.min", "hmac", "menu", "sim", "sms", "bridge")
+    js = f"const PG = {json.dumps(wire)};\n{protocol_js}\n" + "\n".join((ROOT / f"{name}.js").read_text() for name in scripts)
+    html = "<!doctype html><html><head><meta charset=utf-8></head><body><script>" + js + "</script></body></html>"
+    # Expand source fragments at build time. Runtime has a single native workflow.
+    source = re.sub(r"^( *)// @part ([a-z-]+)$",
+                    lambda m: indent((ROOT / f"{m[2]}.cherri").read_text().rstrip(), m[1]),
+                    (ROOT / "pg.cherri.in").read_text(), flags=re.MULTILINE)
+    # Two local navigation steps, then at most one request per returned message.
+    values = {**wire, "FLOW_STEPS": max(5, wire["SMS_LIST_MAX"] + 2)}
+    source = re.sub(r"__WIRE_([A-Z_]+)__", lambda m: str(values[m[1]]), source)
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "PG Control.cherri"
         path.write_text(source)
@@ -44,9 +57,7 @@ def main():
         actions = workflow["WFWorkflowActions"]
         # Revyl verified the nested command-repeat case: Repeat Item becomes
         # empty, while explicit Get Item from List + Dictionary coercion works.
-        expected = {"module": ["name", "id"],
-                    "slot": ["slot", "state"],
-                    "profile": ["id", "name", "status"]}
+        expected = {"module": ["name"], "selected": ["id", "actions"]}
         fields = {name: [] for name in expected}
         indices = []
         for action in workflow["WFWorkflowActions"]:
@@ -65,11 +76,11 @@ def main():
                     raise ValueError("Nested Repeat Item is not stable in iOS")
             if kind == "is.workflow.actions.getitemfromlist":
                 value = params.get("WFInput", {}).get("Value", {})
-                if value.get("VariableName") in {"modules", "slots", "profiles"}:
+                if value.get("VariableName") in {"modules"}:
                     indices.append(value["VariableName"])
         if any(sorted(fields[name]) != sorted(keys) for name, keys in expected.items()):
             raise ValueError(f"Missing explicit item dictionary fields: {fields}")
-        if sorted(indices) != ["modules", "profiles", "slots"]:
+        if indices != ["modules", "modules"]:
             raise ValueError(f"Missing explicit indexed list item reads: {indices}")
         menus = [a for a in workflow["WFWorkflowActions"] if a["WFWorkflowActionIdentifier"] == "is.workflow.actions.choosefromlist"]
         if len(menus) != 1 or menus[0]["WFWorkflowActionParameters"]["WFInput"]["Value"].get("VariableName") != "labels":
@@ -91,7 +102,7 @@ def main():
         ASSET.parent.mkdir(parents=True, exist_ok=True)
         ASSET.write_bytes(raw)
         (ASSET.parent / "pg-control.html").write_text(html)
-        print(f"Wrote credential-free template ({len(raw)} bytes) to {ASSET}")
+        print(f"Wrote credential-free template ({len(actions)} actions, {len(raw)} bytes) to {ASSET}")
 
 
 if __name__ == "__main__":

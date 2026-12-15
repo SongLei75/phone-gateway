@@ -11,7 +11,6 @@ use sha2::{Digest, Sha256};
 pub enum Platform {
     Apns,
     Fcm,
-    Bark,
 }
 
 impl Platform {
@@ -19,7 +18,6 @@ impl Platform {
         match self {
             Self::Apns => "apns",
             Self::Fcm => "fcm",
-            Self::Bark => "bark",
         }
     }
 
@@ -27,7 +25,6 @@ impl Platform {
         match value {
             "apns" => Some(Self::Apns),
             "fcm" => Some(Self::Fcm),
-            "bark" => Some(Self::Bark),
             _ => None,
         }
     }
@@ -47,12 +44,6 @@ impl DeviceInput {
             Platform::Apns => token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()),
             Platform::Fcm => {
                 (20..=4096).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_graphic())
-            }
-            Platform::Bark => {
-                (8..=256).contains(&token.len())
-                    && token
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
             }
         }
     }
@@ -163,17 +154,22 @@ impl Store {
     }
 
     pub fn sender(&self, key: &str) -> rusqlite::Result<Option<(String, DeviceInput)>> {
+        let hash = key_digest(key);
         let guard = self.conn.lock().expect("database mutex poisoned");
-        guard.query_row(
-            "SELECT platform, destination, key_hash FROM senders JOIN devices ON device_hash=key_hash WHERE sender_hash=?1",
-            params![key_digest(key)], |row| Ok((row.get(2)?, Self::route(row)?)),
-        ).optional()
+        let mut query = guard.prepare_cached(
+            "SELECT platform, destination, key_hash FROM senders
+             JOIN devices ON device_hash=key_hash WHERE sender_hash=?1",
+        )?;
+        query
+            .query_row([hash], |row| Ok((row.get(2)?, Self::route(row)?)))
+            .optional()
     }
 
     fn route(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceInput> {
         let platform: String = row.get(0)?;
         Ok(DeviceInput {
-            platform: Platform::parse(&platform).ok_or(rusqlite::Error::InvalidQuery)?,
+            // Retired routes remain in existing databases but cannot receive messages.
+            platform: Platform::parse(&platform).ok_or(rusqlite::Error::QueryReturnedNoRows)?,
             token: row.get(1)?,
         })
     }
@@ -184,19 +180,15 @@ impl Store {
 
     pub fn lookup_hash(&self, hash: &str) -> Result<Option<DeviceInput>, rusqlite::Error> {
         let guard = self.conn.lock().expect("database mutex poisoned");
-        guard
-            .query_row(
-                "SELECT platform, destination FROM devices WHERE key_hash=?1",
-                params![hash],
-                Self::route,
-            )
-            .optional()
+        let mut query =
+            guard.prepare_cached("SELECT platform, destination FROM devices WHERE key_hash=?1")?;
+        query.query_row([hash], Self::route).optional()
     }
 
     pub fn update(&self, key: &str, device: &DeviceInput) -> Result<bool, rusqlite::Error> {
         let guard = self.conn.lock().expect("database mutex poisoned");
         Ok(guard.execute(
-            "UPDATE devices SET platform=?1, destination=?2 WHERE key_hash=?3",
+            "UPDATE devices SET platform=?1, destination=?2 WHERE key_hash=?3 AND platform IN ('fcm','apns')",
             params![device.platform.as_str(), device.token, key_digest(key)],
         )? > 0)
     }

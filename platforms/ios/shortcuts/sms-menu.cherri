@@ -1,0 +1,15 @@
+@title = "SMS"
+if @activeActions contains "__WIRE_LIST__" {
+    @labels += "查询最新一条"
+    @commands += "__WIRE_SMS__ __WIRE_LIST__ 1"
+    @labels += "查询最近 __ 条"
+    @commands += "recent"
+}
+if @activeActions contains "__WIRE_SEND__" {
+    if @activeActions contains "__WIRE_SLOTS__" {
+        @labels += "发送短信"
+        @commands += "__WIRE_SMS__ __WIRE_SLOTS__"
+    }
+}
+@labels += "取消"
+@commands += "stop"

@@ -21,7 +21,7 @@ import io.phonegateway.android.transport.ShortcutExporter
 import org.json.JSONObject
 
 internal class DeviceTools(private val activity: MainActivity, private val settings: SettingsStore) {
-    var pendingShortcut = activity.lastNonConfigurationInstance as? ByteArray
+    var pendingShortcut = activity.lastNonConfigurationInstance as? ShortcutExporter.Export
         private set
 
     fun credentials() {
@@ -57,8 +57,10 @@ internal class DeviceTools(private val activity: MainActivity, private val setti
         activity.toast("凭据已复制，请勿公开")
     }
 
-    fun export() = activity.confirm("导出含凭据的快捷指令",
-        "文件包含 PG 发送 Token 和独立命令密钥。第三方 Shortcuty 将收到完整文件并签名，Apple 也可能接收副本。持有者可投递、查询结果并执行已授权命令，无法管理设备或代发回执。仅在信任这些服务时确认上传。") {
+    fun export() = activity.confirm("导出全权快捷指令？",
+        "文件包含 PG 发送 Token 和独立命令密钥。第三方 Shortcuty 会收到完整文件，Apple 也可能接收副本。\n\n" +
+            "持有者能执行设备现在及今后开放的所有远程操作，包括读取私人短信、付费发送和切换 SIM。更改开关不会使旧文件失效。\n\n" +
+            "仅在信任这些服务时确认上传。若文件泄露，请重置全部访问凭据。") {
         activity.runTask("正在签名，临时网关错误最多重试两次", { ShortcutExporter(activity, settings).sign() }, cancellable = true) {
             pendingShortcut = it
             val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
@@ -73,12 +75,13 @@ internal class DeviceTools(private val activity: MainActivity, private val setti
     }
 
     fun save(code: Int, uri: Uri?) {
-        val bytes = pendingShortcut
+        val export = pendingShortcut
         pendingShortcut = null
         if (code != Activity.RESULT_OK || uri == null) return
-        if (bytes == null) return activity.notice("导出中断", "请重新生成快捷指令")
+        if (export == null) return activity.notice("导出中断", "请重新生成快捷指令")
         activity.runTask("正在保存", {
-            activity.contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: error("无法写入所选位置")
+            activity.contentResolver.openOutputStream(uri)?.use { it.write(export.bytes) } ?: error("无法写入所选位置")
+            settings.activateShortcut(export.credential)
         }) { activity.notice("快捷指令已保存", "请通过可信渠道传给 iPhone 并导入。") }
     }
 
@@ -102,15 +105,18 @@ internal class DeviceTools(private val activity: MainActivity, private val setti
                 val parsed = JSONObject(NativeCore.parseLocal(input.text.toString().trim()))
                 val cmd = parsed.optJSONObject("command")
                     ?: return@setPositiveButton activity.notice("命令无效", parsed.optString("message"))
-                val action = cmd.getString("action")
-                val label = CommandExecutor.label(action)
+                val action = cmd.optString("action")
+                val label = CommandExecutor.label(cmd)
                 fun execute() = activity.runTask("正在执行", {
-                    val result = CommandExecutor(activity).execute(cmd, action == "switch")
+                    val result = CommandExecutor(activity).execute(cmd, CommandExecutor.Access(action == "switch", setOf("list", "send")))
                     ActivityHistory(activity).add("本地 · $label", result.optString("message", "执行完成"))
                     result.toString(2)
                 }) { activity.notice(label, it) }
                 if (action == "switch") activity.confirm("本地切换 SIM？", "切换可能暂时中断移动网络。", ::execute)
-                else execute()
+                else if (cmd.optString("module") == "sms" && action == "send") {
+                    val slot = cmd.getJSONObject("target").getInt("slot")
+                    activity.confirm("从 SIM$slot 发送？可能产生费用", "${cmd.getString("number")}\n${cmd.getString("body")}", ::execute)
+                } else execute()
             }.show()
     }
 

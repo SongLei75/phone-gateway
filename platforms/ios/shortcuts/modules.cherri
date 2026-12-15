@@ -1,0 +1,13 @@
+@title = "选择功能"
+@modules = getValue(@data, "modules")
+@moduleCount = count(@modules, "Items")
+@moduleIndex = 1
+repeat moduleStep for @moduleCount {
+    @module = getListItem(@modules, @moduleIndex)
+    @nameRaw = repeatField(@module.dictionary, "name")
+    @labels += "{@nameRaw}"
+    @commands += "module"
+    @moduleIndex += 1
+}
+@labels += "取消"
+@commands += "stop"

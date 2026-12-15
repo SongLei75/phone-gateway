@@ -1,7 +1,8 @@
-package io.phonegateway.android.sim
+package io.phonegateway.android.telephony
 
 import android.content.Context
 import android.se.omapi.SEService
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
@@ -16,13 +17,17 @@ internal class EuiccCard(private val context: Context, private val slot: Int) {
         0x89.toByte(), 0, 0, 1, 0
     )
 
-    private fun <T> withChannel(block: (android.se.omapi.Channel) -> T): T {
+    // SIM management and the read-only slot overview must not open concurrent channels.
+    private fun <T> withChannel(preview: Boolean = false, block: (android.se.omapi.Channel) -> T): T =
+        synchronized(channelLock) { useChannel(preview, block) }
+
+    private fun <T> useChannel(preview: Boolean, block: (android.se.omapi.Channel) -> T): T {
         val latch = CountDownLatch(1)
         val service = SEService(context, Executor { it.run() }, SEService.OnConnectedListener {
             latch.countDown()
         })
         try {
-            check(latch.await(7, TimeUnit.SECONDS) && service.isConnected) {
+            check(latch.await(if (preview) 1 else 7, TimeUnit.SECONDS) && service.isConnected) {
                 "Android OMAPI 服务未连接"
             }
             val reader = service.readers.firstOrNull {
@@ -32,7 +37,8 @@ internal class EuiccCard(private val context: Context, private val slot: Int) {
             // Following a profile switch, Android may briefly refresh its ARA-M access
             // rules. Retry only opening the channel, never executing an APDU command.
             var opened: Pair<android.se.omapi.Session, android.se.omapi.Channel>? = null
-            for (attempt in 0..2) {
+            val attempts = if (preview) 1 else 3
+            for (attempt in 1..attempts) {
                 try {
                     val session = reader.openSession()
                     try {
@@ -45,9 +51,9 @@ internal class EuiccCard(private val context: Context, private val slot: Int) {
                         if (opened == null) session.close()
                     }
                 } catch (e: SecurityException) {
-                    if (attempt == 2) throw e
+                    if (attempt == attempts) throw e
                 }
-                if (attempt < 2) Thread.sleep(1200)
+                if (attempt < attempts) Thread.sleep(1200)
             }
             val (session, channel) = opened
                 ?: error("无法打开 ISD-R 通道；请检查卡片授权或等待访问规则刷新")
@@ -58,7 +64,7 @@ internal class EuiccCard(private val context: Context, private val slot: Int) {
                 session.close()
             }
         } catch (e: SecurityException) {
-            throw IllegalStateException("Android 拒绝 eUICC 访问：可能是证书未获授权或切卡后访问规则仍在刷新", e)
+            throw SecurityException("Android 拒绝 eUICC 访问：可能是证书未获授权或切卡后访问规则仍在刷新", e)
         } finally {
             service.shutdown()
         }
@@ -67,15 +73,16 @@ internal class EuiccCard(private val context: Context, private val slot: Int) {
     private fun exchange(channel: android.se.omapi.Channel, data: ByteArray): ByteArray {
         require(data.size <= 255) { "APDU 数据超长" }
         val command = byteArrayOf(0x80.toByte(), 0xE2.toByte(), 0x91.toByte(), 0, data.size.toByte()) + data
-        val output = ArrayList<Byte>()
+        val output = ByteArrayOutputStream()
         var response = channel.transmit(command)
         var round = 0
         while (true) {
             check(response.size >= 2) { "卡片返回不完整" }
             val sw1 = response[response.size - 2].toInt() and 0xff
             val sw2 = response[response.size - 1].toInt() and 0xff
-            output.addAll(response.dropLast(2))
-            check(output.size <= 16384) { "卡片返回超长" }
+            val length = response.size - 2
+            check(length <= 16384 - output.size()) { "卡片返回超长" }
+            output.write(response, 0, length)
             if (sw1 == 0x61 && round++ < 40) {
                 response = channel.transmit(byteArrayOf(0, 0xC0.toByte(), 0, 0, sw2.toByte()))
                 continue
@@ -157,14 +164,23 @@ internal class EuiccCard(private val context: Context, private val slot: Int) {
         return encodedTag + encodedSize + value
     }
 
-    fun profiles(): List<Profile> = withChannel(::getProfilesOnChannel)
+    fun profiles(): List<Profile> = withChannel(block = ::getProfilesOnChannel)
+
+    /** Optional metadata. Ordinary SIMs need not provide an accessible ISD-R channel. */
+    fun preview(): List<Profile>? = try {
+        withChannel(preview = true, block = ::getProfilesOnChannel)
+    } catch (e: InterruptedException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
 
     fun switchProfile(iccid: String): String = withChannel { channel ->
         val before = getProfilesOnChannel(channel)
         val target = before.firstOrNull { it.iccid == iccid } ?: error("卡内不存在指定 ICCID")
         if (target.enabled) return@withChannel "该配置已经启用：${target.label}"
         val selector = tlv(0xA0, tlv(0x5A, encodeIccid(iccid)))
-        val payload = tlv(0xBF31, selector + tlv(0x81, byteArrayOf(0)))
+        val payload = tlv(0xBF31, selector + tlv(0x81, byteArrayOf(0xFF.toByte())))
         val reply = exchange(channel, payload)
         val result = decodeTlv(reply).firstOrNull { it.tag == 0xBF31 }
             ?.let { decodeTlv(it.value).firstOrNull { item -> item.tag == 0x80 } }
@@ -190,10 +206,14 @@ internal class EuiccCard(private val context: Context, private val slot: Int) {
             if (id.isBlank()) null else Profile(
                 id,
                 listOf(0x90, 0x92, 0x91).firstNotNullOfOrNull {
-                    values[it]?.value?.toString(Charsets.UTF_8)?.takeIf(String::isNotBlank)
+                    values[it]?.value?.toString(Charsets.UTF_8)?.trim()?.takeIf(String::isNotBlank)
                 } ?: id,
                 values[0x9F70]?.value?.firstOrNull()?.toInt() == 1
             )
         }
+    }
+
+    private companion object {
+        val channelLock = Any()
     }
 }

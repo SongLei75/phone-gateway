@@ -1,0 +1,21 @@
+{
+  "CAPABILITIES": "/capabilities",
+  "SIM": "/sim",
+  "SMS": "/sms",
+  "SLOTS": "slots",
+  "PROFILES": "profiles",
+  "SHOW": "show",
+  "LIST": "list",
+  "SWITCH": "switch",
+  "SEND": "send",
+  "COMMAND_BYTES": 1024,
+  "SIM_SLOT_MAX": 4294967295,
+  "SMS_SLOT_MAX": 65535,
+  "SUBSCRIPTION_MAX": 2147483647,
+  "ICCID_MIN": 18,
+  "ICCID_MAX": 22,
+  "NUMBER_MIN": 3,
+  "NUMBER_MAX": 15,
+  "SMS_LIST_MAX": 100,
+  "CURSOR_BYTES": 64
+}

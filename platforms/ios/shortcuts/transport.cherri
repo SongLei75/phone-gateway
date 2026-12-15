@@ -1,0 +1,59 @@
+@encoded = base64Encode(@command)
+@htmlWithCommand = replaceText("__PG_COMMAND_B64__", @encoded, @html)
+@pageData = base64Encode(@htmlWithCommand)
+@page = "data:text/html;base64,{@pageData}"
+@pageURL = url(@page)
+@response = getWebpageContents(@pageURL)
+@responseText = getText(@response)
+@signed = getDictionary(@responseText)
+@prepared = "{@signed['outcome']}"
+if @prepared != "ok" {
+    alert("{@collected}{@signed['message']}", "PG 未发送")
+    stop()
+}
+@requestId = "{@signed['id']}"
+@requestTimestamp = "{@signed['timestamp']}"
+@requestSignature = "{@signed['signature']}"
+if !@requestId {
+    alert("{@collected}命令缺少请求编号", "PG 无法发送")
+    stop()
+}
+if !@requestTimestamp {
+    alert("{@collected}命令缺少时间戳", "PG 无法发送")
+    stop()
+}
+if !@requestSignature {
+    alert("{@collected}命令签名失败", "PG 无法发送")
+    stop()
+}
+@endpoint = "{@server}/commands/{@requestId}"
+@rawReply = jsonRequest(@endpoint, "POST", {"type":"command", "id":"{@signed['id']}", "timestamp":"{@signed['timestamp']}", "command":"{@signed['command']}", "signature":"{@signed['signature']}"}, {"Authorization":"{@auth}", "Content-Type":"application/json"})
+@reply = getDictionary(@rawReply)
+@status = "{@reply['status']}"
+if @status == "pending" {
+    @polled = downloadURL("{@endpoint}?wait=15", {"Authorization":"{@auth}"})
+    @reply = getDictionary(@polled)
+    @status = "{@reply['status']}"
+}
+if @status != "done" {
+    alert("{@collected}本次请求超时，结果未确认。已停止，未自动重发。", "PG 等待超时")
+    stop()
+}
+@resultText = "{@reply['result']}"
+if !@resultText {
+    alert("{@collected}设备没有返回数据", "PG 无结果")
+    stop()
+}
+@view = "{@signed['view']}"
+if @view != "plain" {
+    @envelope = "reply {@requestId} {@view} {@resultText} {@activeActions}"
+    @replyB64 = base64Encode(@envelope)
+    @replyHTML = replaceText("__PG_COMMAND_B64__", @replyB64, @html)
+    @replyPage = base64Encode(@replyHTML)
+    @replyAddress = "data:text/html;base64,{@replyPage}"
+    @replyURL = url(@replyAddress)
+    @opened = getWebpageContents(@replyURL)
+    @plain = getText(@opened)
+    @resultText = "{@plain}"
+}
+@data = getDictionary(@resultText)

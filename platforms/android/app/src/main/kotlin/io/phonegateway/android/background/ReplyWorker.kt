@@ -11,11 +11,9 @@ import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
-import io.phonegateway.android.CommandExecutor
 import io.phonegateway.android.core.ActivityHistory
 import io.phonegateway.android.core.SettingsStore
 import io.phonegateway.android.transport.GatewayClient
-import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
@@ -56,13 +54,10 @@ class ReplyWorker(context: Context, params: WorkerParameters) : Worker(context, 
     companion object {
         fun schedule(context: Context, settings: SettingsStore, registration: String, id: String,
                      result: String, expires: Long) {
-            val payload = if (result.toByteArray().size <= 6500 &&
-                JSONObject().put("result", result).toString().toByteArray().size <= 7800) result
-                else CommandExecutor.failure("结果过大，无法完整传送").toString()
             val work = OneTimeWorkRequestBuilder<ReplyWorker>().urgent()
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.SECONDS)
-                .setInputData(workDataOf("id" to id, "result" to settings.sealReply(payload),
+                .setInputData(workDataOf("id" to id, "result" to settings.sealReply(result),
                     "registration" to registration, "expires" to expires, "queued" to SystemClock.elapsedRealtime()))
                 .build()
             WorkManager.getInstance(context).enqueueUniqueWork("reply_$id", ExistingWorkPolicy.KEEP, work)

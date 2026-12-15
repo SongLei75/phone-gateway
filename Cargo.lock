@@ -1121,12 +1121,22 @@ dependencies = [
 name = "phone-gateway-core"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "hex",
  "hmac 0.12.1",
  "jni",
- "serde",
+ "phone-gateway-protocol",
+ "ring",
  "serde_json",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "phone-gateway-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

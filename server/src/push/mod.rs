@@ -3,7 +3,6 @@ pub mod apns;
 pub mod fcm;
 
 use crate::{
-    channels::bark::Bark,
     config::Config,
     device::{DeviceInput, Platform},
 };
@@ -47,7 +46,7 @@ impl Message {
             raw,
             content_type: content_type.into(),
             title: title.chars().take(80).collect(),
-            body, // Channel adapters decide their own display limits.
+            body,
         })
     }
 }
@@ -55,7 +54,6 @@ impl Message {
 pub struct Delivery {
     pub apns: Option<apns::Apns>,
     pub fcm: Option<fcm::Fcm>,
-    bark: Bark,
 }
 
 impl Delivery {
@@ -64,16 +62,14 @@ impl Delivery {
             .timeout(Duration::from_secs(12))
             .build()?;
         let apns = apns::Apns::from_config(config)?;
-        let fcm = fcm::Fcm::from_config(config, http.clone())?;
-        let bark = Bark::new(http, &config.bark_base_url)?;
-        Ok(Self { apns, fcm, bark })
+        let fcm = fcm::Fcm::from_config(config, http)?;
+        Ok(Self { apns, fcm })
     }
 
     pub fn available(&self, platform: Platform) -> bool {
         match platform {
             Platform::Apns => self.apns.is_some(),
             Platform::Fcm => self.fcm.is_some(),
-            Platform::Bark => true,
         }
     }
 
@@ -87,7 +83,6 @@ impl Delivery {
                 Some(sender) => sender.send(&device.token, message).await,
                 None => Err("FCM is not configured".into()),
             },
-            Platform::Bark => self.bark.send(&device.token, message).await,
         }
     }
 }

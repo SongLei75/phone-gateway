@@ -7,5 +7,6 @@ object NativeCore {
     }
 
     external fun inspect(contentType: String, raw: String, commandKeyHex: String, nowSeconds: Long): String
+    external fun sealResult(commandKeyHex: String, id: String, result: String): String?
     external fun parseLocal(command: String): String
 }

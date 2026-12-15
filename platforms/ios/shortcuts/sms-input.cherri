@@ -1,0 +1,26 @@
+if @nextCommand == "recent" {
+    // A blank text response stays distinct from a typed zero. Cancel stops the workflow.
+    @countInput = prompt("默认全部短信，最多 __WIRE_SMS_LIST_MAX__ 条", "Text")
+    @command = "recent {@countInput}"
+}
+if @nextCommand beginsWith "compose " {
+    @recipient = prompt("收件号码", "Text")
+    @phone = trimWhitespace(@recipient)
+    if !@phone {
+        stop()
+    }
+    // Both branches must return nonempty text. Shortcuts can treat empty text as a value.
+    @phoneCheck = replaceText('^phone:[+]?[0-9]{__WIRE_NUMBER_MIN__,__WIRE_NUMBER_MAX__}$', "valid", "phone:{@phone}", true, true)
+    if @phoneCheck != "valid" {
+        alert("请输入 __WIRE_NUMBER_MIN__ 至 __WIRE_NUMBER_MAX__ 位数字，可带前导 +，号码中不能有空格或分隔符。", "号码无效")
+        stop()
+    }
+    @body = prompt("短信内容（限单条计费）", "Text")
+    @nonempty = trimWhitespace(@body)
+    if !@nonempty {
+        stop()
+    }
+    confirm("{@chosenLabel} → {@phone}\n\n{@body}", "确认发送？可能产生费用")
+    @bodyB64 = base64Encode(@body)
+    @command = "{@nextCommand} {@phone}.{@bodyB64}"
+}

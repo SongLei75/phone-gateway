@@ -21,7 +21,9 @@ class ShortcutExporter(private val context: Context, private val settings: Setti
         return input.replace(marker, value)
     }
 
-    fun sign(): ByteArray {
+    class Export(val bytes: ByteArray, val credential: SettingsStore.Shortcut)
+
+    fun sign(): Export {
         check(settings.backgroundEnabled && settings.remoteCommands && !settings.routeError) {
             "请先完成设备连接并允许远程命令"
         }
@@ -29,8 +31,8 @@ class ShortcutExporter(private val context: Context, private val settings: Setti
         val sender = settings.senderKey
         require(Regex("pgs_[0-9a-f]{64}").matches(sender)) { "请先更新设备凭据" }
         GatewayClient(server)
-        val key = settings.shortcutKey()
-        val html = replaceOnce(asset("pg-control.html"), "__PG_SHORTCUT_KEY__", key)
+        val credential = settings.prepareShortcut()
+        val html = replaceOnce(asset("pg-control.html"), "__PG_SHORTCUT_KEY__", credential.key)
         val personalized = replaceOnce(
             replaceOnce(
                 replaceOnce(asset("pg-control.plist"), "__PG_HTML_TEXT__", xml(html)),
@@ -87,7 +89,7 @@ class ShortcutExporter(private val context: Context, private val settings: Setti
                     check(signed.size > 32 && signed.copyOfRange(0, 4).contentEquals("AEA1".toByteArray())) {
                         "签名服务未返回可识别的 Apple 快捷指令"
                     }
-                    return signed
+                    return Export(signed, credential)
                 }
             } finally {
                 conn.disconnect()

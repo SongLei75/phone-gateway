@@ -51,7 +51,7 @@ class SettingsStore(context: Context) {
             .remove("route_error").remove("last_received").remove("last_reply").remove("reply_timing")
         if (registered) {
             edit.remove("secure_shortcut_key").remove("secure_command_key")
-            if (!rotation) edit.putBoolean("commands", false).putBoolean("switch", false)
+            if (!rotation) edit.putBoolean("commands", false).putBoolean("switch", false).remove("sms")
         }
         check(edit.commit()) { "无法保存设备注册信息" }
     }
@@ -95,13 +95,32 @@ class SettingsStore(context: Context) {
     fun commandKey() = if (BuildConfig.USE_DEVICE_KEY_FOR_COMMANDS) senderKey.removePrefix("pgs_")
         else getOrCreate("command_key")
 
-    fun shortcutKey() = getOrCreate("shortcut_key")
+    var smsActions: Set<String>
+        get() = prefs.getStringSet("sms", emptySet()).orEmpty()
+        set(value) { prefs.edit().putStringSet("sms", value).apply() }
+
+    // A first export becomes usable only after saving. Never restore a revoked key.
+    class Shortcut(val key: String, val registration: String, val previous: String?)
+
+    fun prepareShortcut(): Shortcut = synchronized(credentialsLock) {
+        val old = readSecret("shortcut_key")
+        Shortcut(old ?: randomKey(), registration, old)
+    }
+
+    fun activateShortcut(export: Shortcut) = synchronized(credentialsLock) {
+        check(registration == export.registration && export.previous == readSecret("shortcut_key")) {
+            "凭据已更换，请重新导出"
+        }
+        if (export.previous == null)
+            check(prefs.edit().putString("secure_shortcut_key", encrypt(export.key)).commit()) { "无法启用快捷指令" }
+    }
+
+    private fun randomKey(): String = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        .joinToString("") { "%02x".format(it) }
 
     private fun getOrCreate(name: String): String = synchronized(credentialsLock) {
         readSecret(name)?.let { return it }
-        val bytes = ByteArray(32)
-        SecureRandom().nextBytes(bytes)
-        val value = bytes.joinToString("") { "%02x".format(it) }
+        val value = randomKey()
         check(prefs.edit().putString("secure_$name", encrypt(value)).commit())
         value
     }

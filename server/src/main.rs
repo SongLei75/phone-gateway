@@ -1,5 +1,4 @@
 mod api;
-mod channels;
 mod config;
 mod device;
 mod push;

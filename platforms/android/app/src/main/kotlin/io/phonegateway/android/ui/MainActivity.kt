@@ -19,6 +19,7 @@ import io.phonegateway.android.core.ActivityHistory
 import io.phonegateway.android.core.SettingsStore
 import io.phonegateway.android.push.FcmRegistration
 import io.phonegateway.android.push.NotificationPublisher
+import io.phonegateway.android.sms.SmsAccess
 import io.phonegateway.android.transport.GatewayClient
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -26,6 +27,7 @@ import java.util.Locale
 
 class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListener {
     private val settings by lazy { SettingsStore(this) }
+    private val smsAccess by lazy { SmsAccess(this) }
     private val history by lazy { ActivityHistory(this) }
     private val prefs by lazy { getSharedPreferences("gateway_settings", MODE_PRIVATE) }
     private val ui by lazy { GatewayViews(this) }
@@ -158,6 +160,7 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
         val device = card()
         text(device, "设备与权限", 18, bold = true)
         text(device, "远程 SIM 切换${if (settings.allowSimSwitch) "已授权" else "已关闭"}", 14, muted)
+        if (settings.smsActions.isNotEmpty()) text(device, "远程短信 · " + smsScope(), 14, muted)
         action(device, "后台运行与设备设置   ›") { show(Page.OPTIONS) }
         activities(false)
     }
@@ -204,6 +207,18 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
         }
         toggle(controls, "开机后同步推送路由", settings.autoStart) { settings.autoStart = it }
         toggle(controls, "常驻通知与前台服务", settings.keepAlive) { settings.keepAlive = it; service() }
+        val sms = card()
+        text(sms, "短信", 18, bold = true)
+        for ((id, label) in smsLabels) {
+            val enabled = id in settings.smsActions
+            toggle(sms, "允许远程${label}短信", enabled) { smsPermission(id, it) }
+            if (enabled) smsProblem(id)?.let { reason ->
+                text(sms, "$label · $reason", 13, warning)
+                if (smsAccess.missing(id).isNotEmpty())
+                    action(sms, "重新授权$label") { smsPermission(id, true) }
+            }
+        }
+        text(sms, "所有有效命令凭据都能使用这里开启的功能，开关更改后立即生效。", 13, muted)
         val access = card()
         val permissions = buildList {
             if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
@@ -222,13 +237,48 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
         action(advanced, "重新连接网关   ›") { show(Page.SETUP) }
     }
 
+    private val smsLabels = mapOf("list" to "读取", "send" to "发送")
+
+    private fun smsProblem(id: String): String? = when {
+        smsAccess.missing(id).isNotEmpty() -> "缺少系统权限"
+        id == "send" && !smsAccess.supportsSending() -> "设备不支持发送"
+        else -> null
+    }
+
+    private fun smsScope() = smsLabels.filterKeys { it in settings.smsActions }
+        .entries.joinToString("、") { (id, label) ->
+            smsProblem(id)?.let { "$label（$it）" } ?: label
+        }
+
+    private fun smsPermission(action: String, enable: Boolean) {
+        if (!enable) {
+            settings.smsActions = settings.smsActions - action
+            render()
+            return
+        }
+        val reading = action == "list"
+        val warning = if (reading) "已授权的发送端能看到系统允许访问的收件箱内容，可能包含私人信息。"
+            else "已授权的发送端可以使用当前有效卡槽发短信，无需在此手机再次确认，可能产生费用。"
+        confirm(if (reading) "允许远程读取短信？" else "允许远程发送短信？", warning) {
+            val missing = smsAccess.missing(action)
+            if (missing.isEmpty()) settings.smsActions = settings.smsActions + action
+            else requestPermissions(missing.toTypedArray(), if (reading) 101 else 102)
+        }
+    }
+
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
+        if (code == 101 || code == 102) {
+            val id = if (code == 101) "list" else "send"
+            if (results.isNotEmpty() && smsAccess.missing(id).isEmpty())
+                settings.smsActions = settings.smsActions + id
+            else notice("短信未授权", "请检查系统权限和安装来源限制。")
+        }
         render()
     }
 
     private fun enableRemote() {
-        confirm("允许签名的远程命令？", "启用后，持有有效凭据的发送端可查询设备信息。远程切卡仍需独立授权。") {
+        confirm("允许签名的远程命令？", "启用后，持有有效凭据的发送端可查询设备信息。远程切卡和短信读写各需独立授权。") {
             settings.remoteCommands = true
             if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
                 PackageManager.PERMISSION_GRANTED) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 100)

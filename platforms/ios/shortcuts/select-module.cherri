@@ -1,0 +1,24 @@
+// Read capabilities only for the selected module. Never execute an id as command text.
+if @nextCommand == "module" {
+    @selected = getListItem(@modules, @selectedIndex)
+    @idRaw = repeatField(@selected.dictionary, "id")
+    @moduleId = "{@idRaw}"
+    @actionsRaw = repeatField(@selected.dictionary, "actions")
+    @activeActions = getText(@actionsRaw)
+    if @moduleId == "sim" {
+        if @activeActions contains "overview" {
+            @nextCommand = "__WIRE_SIM__ __WIRE_SLOTS__ __WIRE_PROFILES__"
+        } else {
+            if @activeActions contains "__WIRE_SLOTS__" {
+                @nextCommand = "__WIRE_SIM__ __WIRE_SLOTS__"
+            }
+        }
+    }
+    if @moduleId == "sms" {
+        @nextCommand = "smsMenu"
+    }
+    if @nextCommand == "module" {
+        show("此功能尚未提供 iOS 快捷指令操作流程")
+        stop()
+    }
+}

@@ -1,0 +1,26 @@
+@chosen = chooseFromList(@labels, "{@title}")
+@chosenLabel = "{@chosen}"
+@nextCommand = ""
+@choiceIndex = 1
+@choiceCount = count(@labels, "Items")
+repeat choiceStep for @choiceCount {
+    @labelItem = getListItem(@labels, @choiceIndex)
+    @labelText = "{@labelItem}"
+    if @labelText == @chosenLabel {
+        @selectedIndex = @choiceIndex
+        @commandItem = getListItem(@commands, @choiceIndex)
+        @nextCommand = "{@commandItem}"
+    }
+    @choiceIndex += 1
+}
+if !@nextCommand {
+    stop()
+}
+if @nextCommand == "stop" {
+    stop()
+}
+if @nextCommand beginsWith "notice " {
+    @note = replaceText("^notice ", "", @nextCommand, true, true)
+    show(@note)
+    stop()
+}

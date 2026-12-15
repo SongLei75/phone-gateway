@@ -5,7 +5,6 @@ pub struct Config {
     pub bind_addr: String,
     pub db_path: PathBuf,
     pub registration_secret: Option<String>,
-    pub bark_base_url: String,
     pub apns_team_id: Option<String>,
     pub apns_key_id: Option<String>,
     pub apns_topic: Option<String>,
@@ -40,8 +39,6 @@ impl Config {
                     PathBuf::from(home).join(".local/share/phone-gateway/devices.db")
                 }),
             registration_secret,
-            bark_base_url: env::var("BARK_BASE_URL")
-                .unwrap_or_else(|_| "https://api.day.app".into()),
             apns_team_id: optional("APNS_TEAM_ID"),
             apns_key_id: optional("APNS_KEY_ID"),
             apns_topic: optional("APNS_TOPIC"),
